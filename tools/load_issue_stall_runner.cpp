@@ -156,12 +156,15 @@ struct trace_decoder_context {
       ambiguous_wait_group_index;
   // Distinct non-NONE decoder INFO notifications in first-seen order.
   std::vector<rocprofiler_thread_trace_decoder_info_t> decoder_infos;
+  int target_simd = -1;
 
   trace_decoder_context(const Disassembler& disas, WaveAnalysis& analysis,
-                        std::optional<std::string>& code_object_decode_error)
+                        std::optional<std::string>& code_object_decode_error,
+                        int target_simd)
       : disas(disas),
         analysis(analysis),
-        code_object_decode_error(code_object_decode_error) {}
+        code_object_decode_error(code_object_decode_error),
+        target_simd(target_simd) {}
 };
 
 std::optional<uint64_t> parse_dispatch_id_from_path(const std::string& path) {
@@ -413,8 +416,13 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
       if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
           ctx.code_object_decode_error)
         break;
-      for (size_t wave_n = 0; wave_n < trace_size; wave_n++)
+      bool any_wave_selected = false;
+      for (size_t wave_n = 0; wave_n < trace_size; wave_n++) {
+        if (ctx.target_simd < 0 || waves[wave_n].simd == ctx.target_simd)
+          any_wave_selected = true;
         ctx.analysis.add_wave(waves[wave_n], wave_complete);
+      }
+      if (!any_wave_selected) break;
       for (auto& split : wave_estimated_splits) {
         trace_decoder_context::EstimatedWaitKey key{split.pcs};
         auto [it, inserted] = ctx.estimated_wait_split_index.emplace(
@@ -699,7 +707,8 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
         }
         return *kind;
       });
-  trace_decoder_context decoder_ctx(*disas, analysis, code_object_decode_error);
+  trace_decoder_context decoder_ctx(*disas, analysis, code_object_decode_error,
+                                    options.simd);
   {
     PHASE_TIMER("trace setup + I/O");
     auto att_data = out_dir.read_att_data(att_path);

@@ -3065,6 +3065,56 @@ TEST(DetectLoopsTest, InteriorUnattributedRecordDoesNotFlushWaveEndExit) {
   }
 }
 
+// Falling through an inner closing branch (0x104) across 0/1/2/4 in-range
+// scalar instructions to a non-taken outer closing branch must keep pass
+// tracking active and preserve 3 inner / 2 outer passes.
+TEST(DetectLoopsTest,
+     OuterClosingBranchFallthroughAfterInnerExitAndScalarWorkPreservesNesting) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kInnerLatch = 0x104;
+  constexpr BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
+
+  for (uint64_t scalars : {0u, 1u, 2u, 4u}) {
+    SCOPED_TRACE(scalars);
+    const uint64_t kOuterLatch = 0x108u + 4u * scalars;
+    const BackEdge kOuter{kCodeObject, kOuterLatch, kHeader};
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    rec(kHeader, kNext);
+    rec(kInnerLatch, kJump);
+    rec(kHeader, kJump);
+    rec(kOuterLatch, kJump);
+    rec(kHeader, kNext);
+    rec(kInnerLatch, kNext);
+    for (uint64_t s = 0; s < scalars; ++s) rec(0x108u + 4u * s, kSalu);
+    rec(kOuterLatch, kNext);
+    rec(kOuterLatch + 4u, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    const DetectedLoop* inner = nullptr;
+    const DetectedLoop* outer = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner = &loop;
+      if (loop.back_edge == kOuter) outer = &loop;
+    }
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(outer, nullptr);
+    EXPECT_EQ(inner->stats.iteration_count, 3u);
+    EXPECT_EQ(outer->stats.iteration_count, 2u);
+  }
+}
+
 // Placing an outer exit guard past both closing branches (0x138 > 0x12c) and
 // reaching it on the final pass from a different conditional branch (0x124 ->
 // 0x138, or via cold trampoline 0x124 -> 0x130 -> 0x138) must retain the exit

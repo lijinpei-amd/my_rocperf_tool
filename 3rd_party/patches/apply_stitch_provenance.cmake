@@ -269,6 +269,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
     bool in_mismatch_scan = false;
     std::optional<int> first_trap_index;
     bool prev_was_indirect_transfer = false;
+    bool prev_was_direct_call = false;
 
     barrier_list_t barrier_gap{};
     struct WaitLookKey
@@ -488,6 +489,16 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
         if (idx >= static_cast<int>(insts.size())) return false;
         if (insts.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED) return false;
         return !has_any_explicit_pc(idx);
+    };
+
+    auto successor_needs_direct_call_target = [&](int idx) -> bool
+    {
+        while (idx < static_cast<int>(insts.size()) &&
+               insts.at(idx).category == WaveInstCategory::TRAP)
+            idx++;
+        if (idx >= static_cast<int>(insts.size())) return false;
+        if (insts.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED) return false;
+        return !explicit_pc_at(idx).has_value();
     };
 
     auto gfx9_next_code = [&](const assemblyLinePtr& cur, bool taken_branch) -> assemblyLinePtr
@@ -971,7 +982,8 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                                                                         need_msg += 1;
                                                                     }
                                                                 }
-                                                                else if (!is_indirect_transfer_line(eb.stop_la, 0))
+                                                                else if (eb.stop_la->cat != InstCategory::IMMED ||
+                                                                         !is_indirect_transfer_line(eb.stop_la, 0))
                                                                 {
                                                                     impossible = true;
                                                                 }
@@ -987,19 +999,29 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                                                     {
                                                         impossible = true;
                                                     }
-                                                    else if (eb.stop_la->cat == InstCategory::BRANCH ||
-                                                             is_direct_call_line(eb.stop_la))
+                                                    else if (eb.stop_la->cat == InstCategory::BRANCH)
                                                     {
                                                         has_tok_bound = true;
                                                         need_min = eb.min_tok;
                                                         need_max = eb.max_tok;
                                                         need_msg = eb.max_msg;
                                                     }
-                                                    else if (!is_indirect_transfer_line(eb.stop_la, 0))
+                                                    else if (eb.stop_la->cat != InstCategory::IMMED)
                                                     {
+                                                        const bool can_swap_into_after =
+                                                            end_idx + 1 < insts.size() &&
+                                                            !gfx9_has_pc[end_idx + 1] &&
+                                                            insts.at(end_idx + 1).category ==
+                                                                WaveInstCategory::IMMED;
+                                                        const bool can_swap_from_before =
+                                                            end_idx > 0 &&
+                                                            insts.at(end_idx - 1).category ==
+                                                                WaveInstCategory::IMMED;
                                                         has_tok_bound = true;
-                                                        need_min = eb.min_tok > 0 ? (eb.min_tok - 1) : 0;
-                                                        need_max = eb.max_tok + 1;
+                                                        need_min = (can_swap_into_after && eb.min_tok > 0)
+                                                                       ? (eb.min_tok - 1)
+                                                                       : eb.min_tok;
+                                                        need_max = can_swap_from_before ? (eb.max_tok + 1) : eb.max_tok;
                                                         need_msg = eb.max_msg;
                                                     }
                                                 }
@@ -1012,7 +1034,8 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                                                         need_max = eb.max_tok + 1;
                                                         need_msg = eb.max_msg + 1;
                                                     }
-                                                    else if (!is_indirect_transfer_line(eb.stop_la, 0))
+                                                    else if (eb.stop_la->cat != InstCategory::IMMED ||
+                                                             !is_indirect_transfer_line(eb.stop_la, 0))
                                                     {
                                                         impossible = true;
                                                     }
@@ -1026,7 +1049,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                                                         need_max = eb.max_tok + 1;
                                                         need_msg = eb.max_msg + 1;
                                                     }
-                                                    else if (!is_indirect_transfer_line(eb.stop_la, 0))
+                                                    else if (eb.stop_la->cat != InstCategory::IMMED)
                                                     {
                                                         has_tok_bound = true;
                                                         need_min = 0;
@@ -1232,7 +1255,8 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                         bool swapped = false;
                         if (idx + 1 < insts.size() &&
                             !has_any_explicit_pc(static_cast<int>(idx + 1)) &&
-                            la->line.find(\"s_endpgm\") != 0)
+                            la->line.find(\"s_endpgm\") != 0 &&
+                            !is_direct_call_line(la))
                         {
                             auto next_la = gfx9_next_code(la, false);
                             if (next_la && insts.at(idx + 1).category == la->cat &&
@@ -1312,7 +1336,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                                 }
                                 else
                                 {
-                                    auto after_la = gfx9_next_code(next_la, false);
+                                    auto after_la = gfx9_next_code(next_la, is_direct_call_line(next_la));
                                     frames.push_back(Gfx9Frame{key});
                                     idx = next_idx;
                                     la = std::move(after_la);
@@ -1469,6 +1493,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
         in_mismatch_scan = false;
         first_trap_index.reset();
         prev_was_indirect_transfer = false;
+        prev_was_direct_call = false;
         return true;
     };
 
@@ -1509,6 +1534,14 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                 auto pc = wave.pc_infos.at(pc_info_index).second;
                 if (!bValid(pc))
                 {
+                    if (prev_was_direct_call && next)
+                    {
+                        // Hardware left the NEW_PC placeholder unfilled after an
+                        // immediate s_call_b64 whose target is already resolved in `next`.
+                        prev_was_direct_call = false;
+                        pc_info_index++;
+                        continue;
+                    }
                     // Unfilled NEW_PC placeholder after an indirect jump / rfe
                     // (e.g. truncated trace). Discard the unexecuted sequential
                     // fall-through and resume at the next explicit PC, if any.
@@ -1517,6 +1550,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                     in_mismatch_scan = false;
                     first_trap_index.reset();
                     prev_was_indirect_transfer = false;
+                    prev_was_direct_call = false;
                     if (pc_info_index + 1 < wave.pc_infos.size())
                     {
                         auto next_inst = wave.pc_infos.at(pc_info_index + 1).first;
@@ -1547,6 +1581,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                     in_mismatch_scan = false;
                     first_trap_index.reset();
                     prev_was_indirect_transfer = false;
+                    prev_was_direct_call = false;
                     notify_stitch_required_failure(pc);
                     if (pc_info_index + 1 < wave.pc_infos.size())
                     {
@@ -1594,6 +1629,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
             const std::optional<int> trap_before = first_trap_index;
             first_trap_index.reset();
             prev_was_indirect_transfer = false;
+            prev_was_direct_call = false;
             inst_index++;
             next = nullptr;
             next_failed_pc.reset();
@@ -1667,11 +1703,15 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                         }
 
                         prev_was_indirect_transfer = is_indirect_transfer_line(line, inst.category);
+                        prev_was_direct_call = is_direct_call_line(line);
 
                         if ((line->cat == InstCategory::BRANCH && inst.category == WaveInstCategory::JUMP) ||
                             is_direct_call_line(line))
                         {
-                            if (successor_needs_target(inst_index))
+                            const bool needs_target = is_direct_call_line(line)
+                                                          ? successor_needs_direct_call_target(inst_index)
+                                                          : successor_needs_target(inst_index);
+                            if (needs_target)
                             {
                                 try
                                 {
@@ -2412,7 +2452,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
             (inst.category == WaveInstCategory::SALU || inst.category == WaveInstCategory::JUMP))
         {
             next_failed_pc.reset();
-            if (successor_needs_target(inst_index + 1))
+            if (successor_needs_direct_call_target(inst_index + 1))
             {
                 try
                 {
@@ -2511,6 +2551,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
   set(_new_4 "            if (gfxip == 9 && next && insts.size() > inst_index + 1 &&
                 !has_any_explicit_pc(inst_index + 1) &&
                 line->line.find(\"s_endpgm\") != 0 &&
+                !is_direct_call_line(line) &&
                 insts.at(inst_index + 1).category == line->cat &&
                 inst.category == next->cat)
             {
@@ -2519,6 +2560,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                 line->parsed = true;
                 next->parsed = true;
                 prev_was_indirect_transfer = is_indirect_transfer_line(next, inst.category);
+                prev_was_direct_call = is_direct_call_line(next);
                 inst_index += 2;
                 num_failed_stitches = 0;
                 in_mismatch_scan = false;
@@ -2526,7 +2568,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                 next_failed_pc.reset();
                 if (is_direct_call_line(next))
                 {
-                    if (successor_needs_target(inst_index))
+                    if (successor_needs_direct_call_target(inst_index))
                     {
                         try
                         {
@@ -2576,6 +2618,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
             in_mismatch_scan = false;
             first_trap_index.reset();
             prev_was_indirect_transfer = is_indirect_transfer_line(line, inst.category);
+            prev_was_direct_call = is_direct_call_line(line);
             line->parsed = true;
         }
         else

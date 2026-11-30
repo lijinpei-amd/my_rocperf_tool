@@ -415,6 +415,73 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       llvm::DenseMap<uint32_t, BlockReachState> bwd_bfs;
     };
     llvm::DenseMap<HeaderKey, HeaderReachIndex> reach_indices;
+    // Shared iterative Tarjan SCC condensation emitting SCC IDs in reverse
+    // topological order (every cross-SCC edge a -> b satisfies a > b) while
+    // attributing edge visits to the caller's counter.
+    auto condense_sccs = [](const auto& adj, std::vector<uint32_t>& scc_id,
+                            std::vector<uint32_t>* scc_size,
+                            uint64_t& edge_visits) -> uint32_t {
+      const uint32_t num_v = static_cast<uint32_t>(adj.size());
+      std::vector<uint32_t> disc(num_v, 0);
+      std::vector<uint32_t> low(num_v, 0);
+      std::vector<uint8_t> on_stack(num_v, 0);
+      std::vector<uint32_t> tarjan_stack;
+      tarjan_stack.reserve(num_v);
+      scc_id.assign(num_v, 0);
+      if (scc_size) scc_size->clear();
+      uint32_t timer = 0;
+      uint32_t num_sccs = 0;
+      struct TarjanFrame {
+        uint32_t u;
+        size_t edge_idx;
+      };
+      std::vector<TarjanFrame> call_stack;
+      call_stack.reserve(num_v);
+      for (uint32_t start = 0; start < num_v; ++start) {
+        if (disc[start] != 0) continue;
+        disc[start] = low[start] = ++timer;
+        tarjan_stack.push_back(start);
+        on_stack[start] = 1;
+        call_stack.push_back({start, 0});
+        while (!call_stack.empty()) {
+          auto& f = call_stack.back();
+          const uint32_t u = f.u;
+          if (f.edge_idx < adj[u].size()) {
+            const uint32_t w = static_cast<uint32_t>(adj[u][f.edge_idx++]);
+            ++edge_visits;
+            if (disc[w] == 0) {
+              disc[w] = low[w] = ++timer;
+              tarjan_stack.push_back(w);
+              on_stack[w] = 1;
+              call_stack.push_back({w, 0});
+            } else if (on_stack[w]) {
+              low[u] = std::min(low[u], disc[w]);
+            }
+          } else {
+            if (low[u] == disc[u]) {
+              const uint32_t cid = num_sccs++;
+              uint32_t sz = 0;
+              for (;;) {
+                const uint32_t x = tarjan_stack.back();
+                tarjan_stack.pop_back();
+                on_stack[x] = 0;
+                scc_id[x] = cid;
+                ++sz;
+                if (x == u) break;
+              }
+              if (scc_size) scc_size->push_back(sz);
+            }
+            const uint32_t low_u = low[u];
+            call_stack.pop_back();
+            if (!call_stack.empty()) {
+              auto& parent = call_stack.back();
+              low[parent.u] = std::min(low[parent.u], low_u);
+            }
+          }
+        }
+      }
+      return num_sccs;
+    };
     auto taken_reachable = [&](const HeaderKey& header, const PcKey& from_pc,
                                const PcKey& to_pc) -> bool {
       const auto u_it = union_taken_edges.find(header);
@@ -445,65 +512,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
           }
         }
         const uint32_t num_v = static_cast<uint32_t>(adj.size());
-        // Iterative Tarjan SCC condensation (emits SCCs in reverse topological
-        // order: every SCC DAG edge a -> b satisfies a > b).
-        std::vector<uint32_t> disc(num_v, 0);
-        std::vector<uint32_t> low(num_v, 0);
-        std::vector<uint8_t> on_stack(num_v, 0);
-        std::vector<uint32_t> tarjan_stack;
-        tarjan_stack.reserve(num_v);
-        idx.scc_id.assign(num_v, 0);
-        uint32_t timer = 0;
-        uint32_t num_sccs = 0;
-        struct TarjanFrame {
-          uint32_t u;
-          size_t edge_idx;
-        };
-        std::vector<TarjanFrame> call_stack;
-        call_stack.reserve(num_v);
-        for (uint32_t start = 0; start < num_v; ++start) {
-          if (disc[start] != 0) continue;
-          disc[start] = low[start] = ++timer;
-          tarjan_stack.push_back(start);
-          on_stack[start] = 1;
-          call_stack.push_back({start, 0});
-          while (!call_stack.empty()) {
-            auto& f = call_stack.back();
-            const uint32_t u = f.u;
-            if (f.edge_idx < adj[u].size()) {
-              const uint32_t w = adj[u][f.edge_idx++];
-              ++g_last_reachability_visits;
-              if (disc[w] == 0) {
-                disc[w] = low[w] = ++timer;
-                tarjan_stack.push_back(w);
-                on_stack[w] = 1;
-                call_stack.push_back({w, 0});
-              } else if (on_stack[w]) {
-                low[u] = std::min(low[u], disc[w]);
-              }
-            } else {
-              if (low[u] == disc[u]) {
-                const uint32_t cid = num_sccs++;
-                uint32_t sz = 0;
-                for (;;) {
-                  const uint32_t x = tarjan_stack.back();
-                  tarjan_stack.pop_back();
-                  on_stack[x] = 0;
-                  idx.scc_id[x] = cid;
-                  ++sz;
-                  if (x == u) break;
-                }
-                idx.scc_size.push_back(sz);
-              }
-              const uint32_t low_u = low[u];
-              call_stack.pop_back();
-              if (!call_stack.empty()) {
-                auto& parent = call_stack.back();
-                low[parent.u] = std::min(low[parent.u], low_u);
-              }
-            }
-          }
-        }
+        const uint32_t num_sccs = condense_sccs(adj, idx.scc_id, &idx.scc_size,
+                                                g_last_reachability_visits);
 
         // Build deduplicated SCC DAG in O(V + E) using vertex buckets.
         std::vector<llvm::SmallVector<uint32_t, 1>> scc_members(num_sccs);
@@ -1021,6 +1031,14 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
             non_taken_counts[edge]++;
             if (std::find(exited.begin(), exited.end(), edge) == exited.end())
               exited.push_back(edge);
+            // Falling through a closing branch of `header` transitions toward
+            // an enclosing loop's closing branch rather than exiting `header`
+            // into an epilogue; clear `last_was_exit_guard` so in-range scalar
+            // work between the inner and outer latches keeps the pass active.
+            if (auto ps_it = pass_states.find(header);
+                ps_it != pass_states.end()) {
+              ps_it->second.last_was_exit_guard = false;
+            }
           }
         }
       }
@@ -1095,62 +1113,9 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       if (missing_pairs == 0) return true;
       if (edge_count < 2) return false;
 
-      // Condense SCCs iteratively (Tarjan) so SCC IDs are in reverse
-      // topological order (every SCC edge su -> sw has su > sw).
-      std::vector<uint32_t> disc(n, 0);
-      std::vector<uint32_t> low(n, 0);
-      std::vector<uint32_t> scc_id(n, 0);
-      std::vector<uint8_t> on_stack(n, 0);
-      std::vector<uint32_t> tarjan_stack;
-      tarjan_stack.reserve(n);
-      uint32_t timer = 0;
-      uint32_t num_sccs = 0;
-      struct TarjanFrame {
-        size_t u;
-        size_t edge_idx;
-      };
-      std::vector<TarjanFrame> call_stack;
-      call_stack.reserve(n);
-      for (size_t start = 0; start < n; ++start) {
-        if (disc[start] != 0) continue;
-        disc[start] = low[start] = ++timer;
-        tarjan_stack.push_back(static_cast<uint32_t>(start));
-        on_stack[start] = 1;
-        call_stack.push_back({start, 0});
-        while (!call_stack.empty()) {
-          auto& f = call_stack.back();
-          const size_t u = f.u;
-          if (f.edge_idx < adj[u].size()) {
-            const size_t w = adj[u][f.edge_idx++];
-            ++g_last_transitive_visits;
-            if (disc[w] == 0) {
-              disc[w] = low[w] = ++timer;
-              tarjan_stack.push_back(static_cast<uint32_t>(w));
-              on_stack[w] = 1;
-              call_stack.push_back({w, 0});
-            } else if (on_stack[w]) {
-              low[u] = std::min(low[u], disc[w]);
-            }
-          } else {
-            if (low[u] == disc[u]) {
-              const uint32_t cid = num_sccs++;
-              for (;;) {
-                const uint32_t x = tarjan_stack.back();
-                tarjan_stack.pop_back();
-                on_stack[x] = 0;
-                scc_id[x] = cid;
-                if (x == u) break;
-              }
-            }
-            const uint32_t low_u = low[u];
-            call_stack.pop_back();
-            if (!call_stack.empty()) {
-              auto& parent = call_stack.back();
-              low[parent.u] = std::min(low[parent.u], low_u);
-            }
-          }
-        }
-      }
+      std::vector<uint32_t> scc_id;
+      const uint32_t num_sccs =
+          condense_sccs(adj, scc_id, nullptr, g_last_transitive_visits);
 
       // Compute vertex-level reachability bitsets per SCC in reverse
       // topological order (su = 0 .. num_sccs - 1), sorting outgoing SCC edges
