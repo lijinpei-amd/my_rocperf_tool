@@ -3270,6 +3270,56 @@ TEST_F(
                 std::string::npos)
           << loop_wait.err;
     }
+
+    // (k) A recorded s_barrier_wait followed by FLAT, FLAT, VMEM, s_endpgm
+    //     must not stop lookahead early on the two-category (FLAT -> VMEM)
+    //     heuristic: recorded mode keeps all 6 PCs with wait dur=7/stall=6 and
+    //     zero memory stalls, while omitted mode keeps wait dur=10/stall=0.
+    for (bool recorded : {false, true}) {
+      SCOPED_TRACE(recorded ? "flat-vmem-recorded" : "flat-vmem-omitted");
+      auto flat_vmem =
+          run_native("gfx1200_barwait_flat_vmem", 12, [&](WaveDataInternal& w) {
+            w.exclude_barrier_wait = true;
+            w.bIsComplete = true;
+            w.begin_time = 0;
+            w.pc_infos = {{0, {0x00u, 1}}};
+            w.instructions.emplace_back(2, WaveInstCategory::IMMED, 1, 0);
+            if (recorded)
+              w.instructions.emplace_back(3, WaveInstCategory::IMMED, 7, 6);
+            w.instructions.emplace_back(13, WaveInstCategory::FLAT, 2, 0);
+            w.instructions.emplace_back(20, WaveInstCategory::FLAT, 2, 0);
+            w.instructions.emplace_back(27, WaveInstCategory::VMEM, 1, 0);
+            w.instructions.emplace_back(28, WaveInstCategory::MSG, 12, 0);
+          });
+      EXPECT_EQ(flat_vmem.exit_code, 0) << flat_vmem.err;
+      EXPECT_EQ(flat_vmem.err.find("Stitch Incomplete"), std::string::npos)
+          << flat_vmem.err;
+      EXPECT_NE(
+          flat_vmem.err.find("[summary] 1 trace(s), 1 waves, 6 instructions"),
+          std::string::npos)
+          << flat_vmem.err;
+      if (recorded) {
+        EXPECT_NE(flat_vmem.out.find(
+                      "\"addr\":\"0x4\",\"inst\":\"s_barrier_wait "
+                      "0\",\"n\":1,\"exec_waves\":1,\"dur\":7,\"stall\":6"),
+                  std::string::npos)
+            << flat_vmem.out;
+      } else {
+        EXPECT_NE(flat_vmem.out.find(
+                      "\"addr\":\"0x4\",\"inst\":\"s_barrier_wait "
+                      "0\",\"n\":1,\"exec_waves\":1,\"dur\":10,\"stall\":0"),
+                  std::string::npos)
+            << flat_vmem.out;
+      }
+      EXPECT_NE(flat_vmem.out.find("\"addr\":\"0x8\",\"inst\":\"flat_load_b32 "
+                                   "v0, v[2:3]\",\"n\":1,\"exec_waves\":1,"
+                                   "\"dur\":2,\"stall\":0"),
+                std::string::npos)
+          << flat_vmem.out;
+      EXPECT_NE(flat_vmem.out.find("\"addr\":\"0x2c\",\"inst\":\"s_endpgm\""),
+                std::string::npos)
+          << flat_vmem.out;
+    }
   }
 
   // 9. Gfx9 record swap must not swap across an explicitly anchored next record

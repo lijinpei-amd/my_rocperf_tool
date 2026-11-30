@@ -250,6 +250,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
     struct HeaderPassState {
       PcKey last_pc;
       PcKey last_taken_pc;
+      bool last_was_exit_guard = false;
       uint32_t step = 0;
       llvm::SmallDenseMap<PcKey, uint32_t, 16> pcs;
     };
@@ -477,6 +478,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         auto& ps = pass_states[inst_key];
         ps.last_pc = inst_key;
         ps.last_taken_pc = inst_key;
+        ps.last_was_exit_guard =
+            is_exit_guard_branch(inst_key, inst_key, inst.category, next_pc);
         ps.step = 1;
         ps.pcs.clear();
         ps.pcs[inst_key] = 1;
@@ -501,6 +504,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
               for (const PcKey& pk : pe.probe_pcs) ps.pcs[pk] = ++ps.step;
               ps.last_pc = inst_key;
               ps.last_taken_pc = inst_key;
+              ps.last_was_exit_guard = true;
               pending_exits.erase(p_it);
               just_woken.insert(header);
             } else {
@@ -540,6 +544,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
               ps.pcs[inst_key] = ++ps.step;
               ps.last_pc = inst_key;
               ps.last_taken_pc = inst_key;
+              ps.last_was_exit_guard = is_exit_guard_branch(
+                  header, inst_key, inst.category, next_pc);
               if (!p_it->second.seen_exit.empty()) {
                 auto& exited = seen_exit[header];
                 exited = std::move(p_it->second.seen_exit);
@@ -571,20 +577,24 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         const auto up_it = union_taken_pcs.find(header);
         const bool in_taken_pc = up_it != union_taken_pcs.end() &&
                                  up_it->second.count(inst_key) != 0;
-        const bool has_seen_exit = seen_exit.count(header) != 0;
-        const bool reachable_outside =
-            taken_reachable(header, ps.last_pc, inst_key) ||
-            (ps.last_taken_pc != ps.last_pc &&
-             taken_reachable(header, ps.last_taken_pc, inst_key));
-        const bool immediate_guard =
-            !has_seen_exit &&
-            is_exit_guard_branch(header, inst_key, inst.category, next_pc);
-        const bool can_stay_outside =
-            in_taken_pc && (reachable_outside || immediate_guard);
+        bool can_stay_outside = false;
+        if (!in_any_edge && in_taken_pc) {
+          const bool has_seen_exit = seen_exit.count(header) != 0;
+          const bool reachable_outside =
+              taken_reachable(header, ps.last_pc, inst_key) ||
+              (ps.last_taken_pc != ps.last_pc &&
+               taken_reachable(header, ps.last_taken_pc, inst_key));
+          const bool immediate_guard =
+              !has_seen_exit &&
+              is_exit_guard_branch(header, inst_key, inst.category, next_pc);
+          can_stay_outside = reachable_outside || immediate_guard;
+        }
         const bool should_retire =
             (!in_any_edge && !can_stay_outside) ||
             (in_any_edge && !in_taken_pc &&
-             inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+             (ps.last_was_exit_guard ||
+              inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP ||
+              inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED));
         if (should_retire) {
           PendingExit& pe = pending_exits[header];
           pe.last_pc = ps.last_pc;
@@ -611,6 +621,9 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         ps.pcs[inst_key] = ++ps.step;
         ps.last_pc = inst_key;
         if (in_taken_pc) ps.last_taken_pc = inst_key;
+        ps.last_was_exit_guard =
+            in_taken_pc &&
+            is_exit_guard_branch(header, inst_key, inst.category, next_pc);
         if (auto it = seen_exit.find(header); it != seen_exit.end()) {
           for (const auto& prev_edge : it->second)
             post_exit_pcs[prev_edge].insert(inst_key);

@@ -195,12 +195,11 @@ inline bool is_skipped_category(InstCategory cat)
         size_t idx;
         uint64_t coid;
         uint64_t addr;
-        int type;
         bool check_anchor;
         bool operator==(const WaitLookKey& o) const
         {
             return idx == o.idx && coid == o.coid && addr == o.addr &&
-                   type == o.type && check_anchor == o.check_anchor;
+                   check_anchor == o.check_anchor;
         }
     };
     struct WaitLookKeyHash
@@ -210,7 +209,6 @@ inline bool is_skipped_category(InstCategory cat)
             size_t h = std::hash<size_t>{}(s.idx);
             h ^= std::hash<uint64_t>{}(s.coid) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             h ^= std::hash<uint64_t>{}(s.addr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-            h ^= std::hash<int>{}(s.type) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             h ^= std::hash<bool>{}(s.check_anchor) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             return h;
         }
@@ -633,13 +631,11 @@ inline bool is_skipped_category(InstCategory cat)
                     bool has_alt = false;
                     size_t alt_idx = 0;
                     assemblyLinePtr alt_la = nullptr;
-                    int alt_type = 0;
                     bool alt_check_anchor = false;
                 };
                 std::vector<WaitFrame> frames;
                 size_t idx = static_cast<size_t>(inst_index);
                 assemblyLinePtr la = next;
-                int type = 0;
                 bool check_anchor = false;
                 bool result = false;
 
@@ -667,7 +663,7 @@ inline bool is_skipped_category(InstCategory cat)
 
                     if (!have_result)
                     {
-                        WaitLookKey key{idx, la->addr.code_object_id, la->addr.address, type, check_anchor};
+                        WaitLookKey key{idx, la->addr.code_object_id, la->addr.address, check_anchor};
                         auto [it, inserted] = wait_lookahead_memo.emplace(key, uint8_t{0});
                         if (!inserted)
                         {
@@ -714,7 +710,6 @@ inline bool is_skipped_category(InstCategory cat)
                                 frame.has_alt = true;
                                 frame.alt_idx = idx + 1;
                                 frame.alt_la = after_wait;
-                                frame.alt_type = type;
                                 frame.alt_check_anchor = true;
                             }
                             frames.push_back(std::move(frame));
@@ -746,85 +741,67 @@ inline bool is_skipped_category(InstCategory cat)
                                 }
                                 else
                                 {
-                                    int next_type = type;
-                                    if (inst2cat != WaveInstCategory::IMMED &&
-                                        line2cat != InstCategory::VALU &&
-                                        line2cat != InstCategory::V_MOV_B64)
+                                    bool followed_indirect = false;
+                                    if (is_indirect_transfer(la, inst2cat))
                                     {
-                                        if (type != 0 && type != (int) line2cat)
+                                        size_t target_idx = next_idx;
+                                        while (target_idx < wave.instructions.size() &&
+                                               wave.instructions.at(target_idx).category == WaveInstCategory::TRAP)
+                                            target_idx++;
+                                        if (target_idx >= wave.instructions.size() ||
+                                            wave.instructions.at(target_idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
                                         {
                                             it->second = 2;
                                             result = true;
                                             have_result = true;
+                                            followed_indirect = true;
                                         }
-                                        next_type = (int) line2cat;
-                                    }
-                                    if (!have_result)
-                                    {
-                                        bool followed_indirect = false;
-                                        if (is_indirect_transfer(la, inst2cat))
+                                        else if (has_any_explicit_pc(static_cast<int>(target_idx)))
                                         {
-                                            size_t target_idx = next_idx;
-                                            while (target_idx < wave.instructions.size() &&
-                                                   wave.instructions.at(target_idx).category == WaveInstCategory::TRAP)
-                                                target_idx++;
-                                            if (target_idx >= wave.instructions.size() ||
-                                                wave.instructions.at(target_idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
+                                            followed_indirect = true;
+                                            if (auto target = explicit_pc_at(static_cast<int>(target_idx)))
                                             {
-                                                it->second = 2;
-                                                result = true;
-                                                have_result = true;
-                                                followed_indirect = true;
-                                            }
-                                            else if (has_any_explicit_pc(static_cast<int>(target_idx)))
-                                            {
-                                                followed_indirect = true;
-                                                if (auto target = explicit_pc_at(static_cast<int>(target_idx)))
+                                                assemblyLinePtr target_la = nullptr;
+                                                try
                                                 {
-                                                    assemblyLinePtr target_la = nullptr;
-                                                    try
-                                                    {
-                                                        target_la = pctranslator->getcode(*target);
-                                                    }
-                                                    catch (...)
-                                                    {
-                                                        target_la = nullptr;
-                                                    }
-                                                    if (!target_la)
-                                                    {
-                                                        it->second = 2;
-                                                        result = true;
-                                                        have_result = true;
-                                                    }
-                                                    else
-                                                    {
-                                                        frames.push_back(WaitFrame{key});
-                                                        idx = target_idx;
-                                                        la = std::move(target_la);
-                                                        type = next_type;
-                                                        check_anchor = false;
-                                                        continue;
-                                                    }
+                                                    target_la = pctranslator->getcode(*target);
                                                 }
-                                                else
+                                                catch (...)
+                                                {
+                                                    target_la = nullptr;
+                                                }
+                                                if (!target_la)
                                                 {
                                                     it->second = 2;
                                                     result = true;
                                                     have_result = true;
                                                 }
+                                                else
+                                                {
+                                                    frames.push_back(WaitFrame{key});
+                                                    idx = target_idx;
+                                                    la = std::move(target_la);
+                                                    check_anchor = false;
+                                                    continue;
+                                                }
+                                            }
+                                            else
+                                            {
+                                                it->second = 2;
+                                                result = true;
+                                                have_result = true;
                                             }
                                         }
-                                        if (!followed_indirect)
-                                        {
-                                            auto next_la = next_code(
-                                                la, line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP);
-                                            frames.push_back(WaitFrame{key});
-                                            idx = next_idx;
-                                            la = std::move(next_la);
-                                            type = next_type;
-                                            check_anchor = true;
-                                            continue;
-                                        }
+                                    }
+                                    if (!followed_indirect)
+                                    {
+                                        auto next_la = next_code(
+                                            la, line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP);
+                                        frames.push_back(WaitFrame{key});
+                                        idx = next_idx;
+                                        la = std::move(next_la);
+                                        check_anchor = true;
+                                        continue;
                                     }
                                 }
                             }
@@ -844,7 +821,6 @@ inline bool is_skipped_category(InstCategory cat)
                             top.has_alt = false;
                             idx = top.alt_idx;
                             la = std::move(top.alt_la);
-                            type = top.alt_type;
                             check_anchor = top.alt_check_anchor;
                             have_result = false;
                             break;

@@ -2315,23 +2315,23 @@ TEST(DetectLoopsTest,
   constexpr uint64_t kHeader = 0x100;
   constexpr uint64_t kOuterLatch = 0x130;
 
-  for (int layout : {0, 1, 2}) {
+  for (int layout : {0, 1, 2, 3, 4}) {
     // layout 0: helper at 0x114 after inner latch 0x110 (inside [0x100, 0x130])
     // layout 1: helper at 0x10c before inner latch 0x118 (inside [0x100,
     // 0x118])
     // layout 2: inverted outer latch 0x118 < inner latch 0x130, helper at 0x10c
+    // layout 3: in-range JUMP epilogue at 0x134 before outer latch 0x138
+    // layout 4: in-range fall-through SALU epilogue at 0x134 before outer 0x138
     const uint64_t kInnerLatch =
-        layout == 0 ? 0x110 : (layout == 1 ? 0x118 : 0x130);
-    const uint64_t kOuter = layout == 2 ? 0x118 : kOuterLatch;
+        layout == 0 ? 0x110 : (layout == 2 ? 0x130 : 0x118);
+    const uint64_t kOuter =
+        layout == 2 ? 0x118 : (layout >= 3 ? 0x138 : kOuterLatch);
     const uint64_t kHelper = layout == 0 ? 0x114 : 0x10c;
     const BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
     const BackEdge kOuterEdge{kCodeObject, kOuter, kHeader};
 
     for (bool epilogue_calls_helper : {false, true}) {
-      SCOPED_TRACE(std::string(layout == 0
-                                   ? "after-inner-"
-                                   : (layout == 1 ? "inside-inner-"
-                                                  : "inverted-outer-")) +
+      SCOPED_TRACE(std::string("layout=") + std::to_string(layout) + "-" +
                    (epilogue_calls_helper ? "helper" : "direct"));
       std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
       auto add = [&](uint64_t addr,
@@ -2364,6 +2364,7 @@ TEST(DetectLoopsTest,
       add(0x124, kSalu);
       add(0x128, kSalu);
       add(0x12c, kNext);
+      if (layout >= 3) add(0x130, kJump);
       add(kOuter, kJump);
       // Outer pass 2: two taken inner passes + early exit to epilogue (0x134).
       inner_pass();
@@ -2375,13 +2376,13 @@ TEST(DetectLoopsTest,
       add(0x124, kSalu);
       add(0x128, kSalu);
       add(0x12c, kJump);
-      add(0x134, kJump);
+      add(0x134, layout == 4 ? kSalu : kJump);
       if (epilogue_calls_helper) {
         add(kHelper, kSalu);
         add(kHelper + 4, kNext);
         add(kHelper + 8, kJump);
       }
-      add(0x138, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+      add(0x13c, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
 
       rocprofiler_thread_trace_decoder_wave_t wave{};
       wave.instructions_array = insts.data();
@@ -2399,6 +2400,46 @@ TEST(DetectLoopsTest,
       EXPECT_EQ(inner->stats.iteration_count, 6u);
       EXPECT_EQ(outer->stats.iteration_count, 2u);
     }
+  }
+}
+
+// A long previously unseen in-range cold path executed on the final pass must
+// not trigger per-instruction graph reachability searches.
+TEST(DetectLoopsTest, UnseenInRangeColdPathAvoidsQuadraticReachability) {
+  constexpr uint64_t kPathLen = 2048;
+  constexpr uint64_t kHot = 4u * (kPathLen + 2u);
+  std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+  insts.reserve(3u * kPathLen + 8u);
+  auto emit = [&](uint64_t pc,
+                  rocprofiler_thread_trace_decoder_inst_category_t cat) {
+    auto& inst = insts.emplace_back();
+    inst.pc = {pc, kCodeObject};
+    inst.category = cat;
+    inst.duration = kDuration;
+    inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+  };
+  for (int p = 0; p < 2; ++p) {
+    emit(0, kJump);
+    for (uint64_t b = 0; b < kPathLen; ++b) emit(kHot + 4u * b, kSalu);
+    emit(kHot + 4u * kPathLen, p ? kNext : kJump);
+    if (p) emit(kHot + 4u * kPathLen + 4u, kJump);
+  }
+  emit(0, kNext);
+  for (uint64_t b = 0; b < kPathLen; ++b) emit(4u + 4u * b, kSalu);
+  emit(4u + 4u * kPathLen, kJump);
+  emit(kHot + 4u * kPathLen + 8u, kSalu);
+
+  rocprofiler_thread_trace_decoder_wave_t wave{};
+  wave.instructions_array = insts.data();
+  wave.instructions_size = insts.size();
+
+  auto info = detect_loops(wave, /*wave_complete=*/true);
+  ASSERT_EQ(info.loops.size(), 2u);
+  for (const auto& loop : info.loops) {
+    if (loop.back_edge.source_addr == kHot + 4u * kPathLen)
+      EXPECT_EQ(loop.stats.iteration_count, 3u);
+    else if (loop.back_edge.source_addr == kHot + 4u * kPathLen + 4u)
+      EXPECT_EQ(loop.stats.iteration_count, 2u);
   }
 }
 
