@@ -79,11 +79,7 @@ class LoadIssueStallTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    if (!root_.empty()) {
-      for (const auto& p : locked_paths_)
-        fs::permissions(p, fs::perms::owner_all);
-      fs::remove_all(root_);
-    }
+    if (!root_.empty()) fs::remove_all(root_);
   }
 
   void add_code_object(const std::string& prefix, uint64_t id,
@@ -115,7 +111,6 @@ class LoadIssueStallTest : public ::testing::Test {
   }
 
   fs::path root_;
-  std::vector<fs::path> locked_paths_;
 };
 
 ReportConfig static_json_config() {
@@ -160,7 +155,7 @@ TEST_F(LoadIssueStallTest, TriggersDecoderClassifierInitPredicate) {
   const auto* obj = disas.find_code_object(1);
   ASSERT_NE(obj, nullptr);
   auto text_or_fail = [&](uint64_t addr) -> std::string {
-    auto res = obj->text_at(addr);
+    auto res = obj->try_text_at(addr);
     if (!res) {
       ADD_FAILURE() << llvm::toString(res.takeError());
       return {};
@@ -859,8 +854,9 @@ TEST_F(LoadIssueStallTest, ReportNoneEmitsZeroStdoutWithInfoAndDecoderError) {
 TEST_F(LoadIssueStallTest,
        WarmupDoesNotStartParallelAfterCodeObjectLoadOrUnreadableFailure) {
   // Run "a" has a corrupt code object, so its trace fails with CodeObjectLoad
-  // before reaching the decoder. Run "b" has an unreadable first trace (when
-  // not running as root), a valid warmup trace, and parallel traces.
+  // before reaching the decoder. Run "b" has an unreadable first trace (a
+  // dangling symlink, which fails to open at every privilege level including
+  // root), a valid warmup trace, and parallel traces.
   {
     std::ofstream bad_co(root_ / "a_gfx942_code_object_id_1.out",
                          std::ios::binary);
@@ -869,16 +865,8 @@ TEST_F(LoadIssueStallTest,
   add_trace("a", 0, 1, "a0");
 
   add_code_object("b", 1);
-  const std::string unreadable_path = add_trace("b", 0, 1, "unreadable");
-  fs::permissions(unreadable_path, fs::perms::none);
-  locked_paths_.push_back(unreadable_path);
-  // Check whether permissions actually block reading (e.g. non-root user).
-  const bool unreadable_enforced = !std::ifstream(unreadable_path).is_open();
-  if (!unreadable_enforced) {
-    fs::permissions(unreadable_path, fs::perms::owner_all);
-    // Keep it empty so it still does not initialize the classifier.
-    add_trace("b", 0, 1, "");
-  }
+  fs::create_symlink(root_ / "missing_trace_target.att",
+                     root_ / "b_1_shader_engine_0_1.att");
   add_trace("b", 1, 1, "init");
   add_trace("b", 2, 1, "p2");
   add_trace("b", 3, 1, "p3");
@@ -894,14 +882,12 @@ TEST_F(LoadIssueStallTest,
                            rocprof_trace_decoder_isa_callback_t isa_cb,
                            void* userdata) {
     const std::string tag = read_se_bytes(se_cb, userdata);
-    if (!tag.empty()) {
-      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-      WaveBuilder wb;
-      wb.inst(kAddrSEndpgm, kImmed);
-      auto w = wb.wave();
-      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-    }
+    EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    WaveBuilder wb;
+    wb.inst(kAddrSEndpgm, kImmed);
+    auto w = wb.wave();
+    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
     handoff.record_decode_done(tag);
     return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
   };
@@ -911,19 +897,14 @@ TEST_F(LoadIssueStallTest,
   EXPECT_TRUE(handoff.all_serial_on_main);
   EXPECT_EQ(handoff.handoff_calls, 1u);
   EXPECT_EQ(handoff.first_parallel_index, std::optional<size_t>(3));
+  EXPECT_EQ(handoff.completed_before_handoff,
+            (std::vector<std::string>{"init"}));
   EXPECT_NE(res.err.find("a code object of their run could not be loaded"),
             std::string::npos)
       << res.err;
-  if (unreadable_enforced) {
-    EXPECT_EQ(handoff.completed_before_handoff,
-              (std::vector<std::string>{"init"}));
-    EXPECT_NE(res.err.find("1 of 7 trace(s) could not be read"),
-              std::string::npos)
-        << res.err;
-  } else {
-    EXPECT_EQ(handoff.completed_before_handoff,
-              (std::vector<std::string>{"", "init"}));
-  }
+  EXPECT_NE(res.err.find("1 of 7 trace(s) could not be read"),
+            std::string::npos)
+      << res.err;
 }
 
 TEST_F(LoadIssueStallTest,
@@ -1590,7 +1571,8 @@ TEST_F(LoadIssueStallTest,
       << res.out;
 }
 
-TEST_F(LoadIssueStallTest, LateInstTextsFailurePreservesHealthyTracesAndOrder) {
+TEST_F(LoadIssueStallTest,
+       WaveOnlyUnknownCodeObjectFailsConsistentlyAcrossAllReportModes) {
   add_code_object("run", 1);
   add_trace("run", 0, 1, "good0");
   const std::string bad_path = add_trace("run", 1, 1, "missing_wave_only");
@@ -1602,8 +1584,8 @@ TEST_F(LoadIssueStallTest, LateInstTextsFailurePreservesHealthyTracesAndOrder) {
               rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata) {
       const std::string tag = read_se_bytes(se_cb, userdata);
       // Valid ISA query for all traces; only trace 1's WAVE record carries an
-      // absent nonzero code object ID, so WaveAnalysis's classifier falls back
-      // to InstKind{} and InstTexts::of is the first failing lookup.
+      // absent nonzero code object ID, which RECORD_WAVE must reject before
+      // report selection across every --report mode.
       EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
                 ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
       rocprofiler_thread_trace_decoder_inst_t inst{};
@@ -1618,31 +1600,173 @@ TEST_F(LoadIssueStallTest, LateInstTextsFailurePreservesHealthyTracesAndOrder) {
     };
   };
 
-  CliRunOptions serial_opts;
-  serial_opts.jobs = 1;
-  serial_opts.decode_fn = make_decode_fn();
-  auto serial =
-      invoke(static_json_config(), static_inst_options(), serial_opts);
+  for (ReportKind kind :
+       {ReportKind::StaticInst, ReportKind::DynamicInst,
+        ReportKind::LoopSummary, ReportKind::LoopDetail, ReportKind::None}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    ReportConfig cfg;
+    cfg.report = kind;
+    cfg.aggregate = AggregateScope::All;
+    cfg.format = ReportFormat::Json;
 
-  CliRunOptions parallel_opts;
-  parallel_opts.jobs = 4;
-  parallel_opts.decode_fn = make_decode_fn();
-  auto parallel =
-      invoke(static_json_config(), static_inst_options(), parallel_opts);
+    WaveAnalysisOptions opts;
+    opts.detect_loops =
+        (kind == ReportKind::LoopSummary || kind == ReportKind::LoopDetail);
+    opts.aggregate = AggregateScope::All;
+    opts.wave_loop_rows = false;
+    if (kind == ReportKind::StaticInst)
+      opts.inst_profile = InstProfileKind::Static;
+    else if (kind == ReportKind::DynamicInst)
+      opts.inst_profile = InstProfileKind::Dynamic;
 
-  EXPECT_EQ(serial.exit_code, 1);
-  EXPECT_EQ(parallel.exit_code, 1);
-  EXPECT_EQ(serial.out, parallel.out);
-  EXPECT_EQ(serial.err, parallel.err);
+    CliRunOptions serial_opts;
+    serial_opts.jobs = 1;
+    serial_opts.decode_fn = make_decode_fn();
+    auto serial = invoke(cfg, opts, serial_opts);
 
-  EXPECT_EQ(serial.err,
-            "error: " + bad_path +
-                ": code object decode failed: unknown code object id 77\n"
-                "[summary] 2 trace(s), 2 waves, 2 instructions decoded\n"
-                "[summary] 1 of 3 trace(s) failed to decode a code object\n");
-  EXPECT_NE(serial.out.find("\"se_id\":0"), std::string::npos) << serial.out;
-  EXPECT_EQ(serial.out.find("\"se_id\":1"), std::string::npos) << serial.out;
-  EXPECT_NE(serial.out.find("\"se_id\":2"), std::string::npos) << serial.out;
+    CliRunOptions parallel_opts;
+    parallel_opts.jobs = 4;
+    parallel_opts.decode_fn = make_decode_fn();
+    auto parallel = invoke(cfg, opts, parallel_opts);
+
+    EXPECT_EQ(serial.exit_code, 1);
+    EXPECT_EQ(parallel.exit_code, 1);
+    EXPECT_EQ(serial.out, parallel.out);
+    EXPECT_EQ(serial.err, parallel.err);
+
+    EXPECT_NE(serial.err.find("error: " + bad_path +
+                              ": names code object id 77, which its run does "
+                              "not have\n"),
+              std::string::npos)
+        << serial.err;
+    EXPECT_NE(serial.err.find("[summary] 2 trace(s), 2 waves, 2 instructions"),
+              std::string::npos)
+        << serial.err;
+    EXPECT_NE(serial.err.find("[summary] 1 of 3 trace(s) name a code object "
+                              "their run does not have\n"),
+              std::string::npos)
+        << serial.err;
+    // Dispatch must never be falsely declared loop-free when SE 1 failed.
+    EXPECT_EQ(serial.err.find("contained no loop"), std::string::npos)
+        << serial.err;
+
+    if (kind == ReportKind::None) {
+      EXPECT_TRUE(serial.out.empty());
+    } else if (kind == ReportKind::StaticInst ||
+               kind == ReportKind::DynamicInst) {
+      EXPECT_NE(serial.out.find("\"se_id\":0"), std::string::npos)
+          << serial.out;
+      EXPECT_EQ(serial.out.find("\"se_id\":1"), std::string::npos)
+          << serial.out;
+      EXPECT_NE(serial.out.find("\"se_id\":2"), std::string::npos)
+          << serial.out;
+    }
+  }
+}
+
+TEST_F(LoadIssueStallTest,
+       StitcherLookaheadPastTextEndSucceedsWhileExecutedOutOfRangeFails) {
+  constexpr uint64_t kOnePastTextEnd = 0x10;  // gfx942_classifier .text is 0x10
+  add_code_object("run", 1);
+  add_trace("run", 0, 1, "lookahead_ok");
+  const std::string bad_exec_path = add_trace("run", 1, 1, "executed_oob");
+
+  // First check: trace 0 alone with speculative lookahead past final s_endpgm
+  // succeeds cleanly (exit 0, 1 wave, 1 instruction).
+  {
+    auto lookahead_dir = root_ / "lookahead_only";
+    fs::create_directories(lookahead_dir);
+    fs::copy_file(fixture_code_object_path("gfx942_classifier"),
+                  lookahead_dir / "run_gfx942_code_object_id_1.out");
+    std::ofstream(lookahead_dir / "run_1_shader_engine_0_1.att",
+                  std::ios::binary)
+        << "ok";
+
+    std::string out, err;
+    CliRunOptions opts;
+    opts.jobs = 1;
+    opts.stdout_sink = [&](std::string_view s) { out += s; };
+    opts.stderr_sink = [&](std::string_view s) { err += s; };
+    opts.flush_stdout = [] {};
+    opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
+                        rocprof_trace_decoder_trace_callback_t trace_cb,
+                        rocprof_trace_decoder_isa_callback_t isa_cb,
+                        void* userdata) {
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      // Speculative lookahead past the final s_endpgm returns INVALID_ARGUMENT
+      // without failing the trace.
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+      WaveBuilder wb;
+      wb.inst(kAddrSEndpgm, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+    int rc = run_cli(lookahead_dir.string(), static_json_config(),
+                     static_inst_options(), opts);
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(err, "[summary] 1 trace(s), 1 waves, 1 instructions decoded\n");
+    EXPECT_NE(out.find("s_endpgm"), std::string::npos) << out;
+    fs::remove_all(lookahead_dir);
+  }
+
+  // Second check: when a wave actually executes an out-of-range PC, every
+  // report mode (static_inst, loop_summary, none) fails trace 1 while keeping
+  // trace 0 (which only did speculative lookahead).
+  for (ReportKind kind :
+       {ReportKind::StaticInst, ReportKind::LoopSummary, ReportKind::None}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    ReportConfig cfg;
+    cfg.report = kind;
+    cfg.aggregate = AggregateScope::All;
+    cfg.format = ReportFormat::Json;
+
+    WaveAnalysisOptions opts;
+    opts.detect_loops = (kind == ReportKind::LoopSummary);
+    opts.aggregate = AggregateScope::All;
+    if (kind == ReportKind::StaticInst)
+      opts.inst_profile = InstProfileKind::Static;
+
+    CliRunOptions run_opts;
+    run_opts.jobs = 2;
+    run_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t se_cb,
+                            rocprof_trace_decoder_trace_callback_t trace_cb,
+                            rocprof_trace_decoder_isa_callback_t isa_cb,
+                            void* userdata) {
+      const std::string tag = read_se_bytes(se_cb, userdata);
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+      WaveBuilder wb;
+      if (tag == "executed_oob") {
+        wb.inst(kOnePastTextEnd, kImmed);
+      } else {
+        wb.inst(kAddrSEndpgm, kImmed);
+      }
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+
+    auto res = invoke(cfg, opts, run_opts);
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_NE(res.err.find("error: " + bad_exec_path +
+                           ": code object decode failed:"),
+              std::string::npos)
+        << res.err;
+    EXPECT_NE(res.err.find("vaddr 0x10 is outside every .text section"),
+              std::string::npos)
+        << res.err;
+    EXPECT_NE(res.err.find("[summary] 1 trace(s), 1 waves, 1 instructions"),
+              std::string::npos)
+        << res.err;
+    EXPECT_NE(res.err.find("[summary] 1 of 2 trace(s) failed to decode a code"),
+              std::string::npos)
+        << res.err;
+  }
 }
 
 TEST_F(LoadIssueStallTest,

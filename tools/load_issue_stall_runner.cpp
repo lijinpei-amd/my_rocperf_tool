@@ -153,7 +153,13 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
       ctx.unknown_code_object_id = pc.code_object_id;
     return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT;
   }
-  auto text_size = obj->copy_text_at(
+  // The stitcher speculatively probes `line->next` after every instruction,
+  // including the final `s_endpgm` at the end of `.text`. Return an error to
+  // the stitcher without failing the trace unless an actual executed wave
+  // record references an out-of-range PC (checked in RECORD_WAVE and analysis).
+  if (!obj->contains(pc.address))
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT;
+  auto text_size = obj->try_copy_text_at(
       pc.address, llvm::MutableArrayRef<char>(isa_instruction, *isa_size));
   if (!text_size) {
     if (!ctx.code_object_decode_error)
@@ -166,7 +172,7 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
     *isa_size = *text_size;
     return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_OUT_OF_RESOURCES;
   }
-  auto inst_size = obj->size_at(pc.address);
+  auto inst_size = obj->try_size_at(pc.address);
   if (!inst_size) {
     if (!ctx.code_object_decode_error)
       ctx.code_object_decode_error = llvm::toString(inst_size.takeError());
@@ -191,23 +197,49 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
     default:
       break;
     case ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE: {
-      // Once an unresolved raw PC has occurred, keep subsequent waves out of
-      // WaveAnalysis (which assumes non-null wave records are attributed) while
-      // still capturing RECORD_INFO warnings for the trace.
-      if (ctx.unresolved_raw_pc_addr || !trace_events || trace_size == 0) break;
+      // Once a trace-wide attribution or decode failure has occurred, keep
+      // subsequent waves out of WaveAnalysis (which assumes non-null records
+      // are attributed to loaded code objects) while still capturing
+      // RECORD_INFO warnings. Validate every attributed wave record's code
+      // object ID and section membership before report selection so errors
+      // are consistent across all --report modes (including none/loop_summary).
+      if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
+          ctx.code_object_decode_error || !trace_events || trace_size == 0)
+        break;
       const auto* waves =
           static_cast<const rocprofiler_thread_trace_decoder_wave_t*>(
               trace_events);
+      uint64_t last_co_id = 0;
+      const ObjectFileInfo* last_obj = nullptr;
       for (size_t wave_n = 0; wave_n < trace_size; wave_n++) {
         const auto& wave = waves[wave_n];
         for (uint64_t j = 0; j < wave.instructions_size; ++j) {
           const auto& pc = wave.instructions_array[j].pc;
-          if (pc.code_object_id == 0 && pc.address != 0) {
-            ctx.unresolved_raw_pc_addr = pc.address;
+          if (pc.code_object_id == 0) {
+            if (pc.address != 0) {
+              ctx.unresolved_raw_pc_addr = pc.address;
+              break;
+            }
+            continue;
+          }
+          if (pc.code_object_id != last_co_id) {
+            last_obj = ctx.disas.find_code_object(pc.code_object_id);
+            if (!last_obj) {
+              ctx.unknown_code_object_id = pc.code_object_id;
+              break;
+            }
+            last_co_id = pc.code_object_id;
+          }
+          if (!last_obj->contains(pc.address)) {
+            auto err = last_obj->try_size_at(pc.address);
+            if (!err)
+              ctx.code_object_decode_error = llvm::toString(err.takeError());
             break;
           }
         }
-        if (ctx.unresolved_raw_pc_addr) break;
+        if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
+            ctx.code_object_decode_error)
+          break;
         ctx.analysis.add_wave(wave);
       }
       break;
@@ -247,14 +279,14 @@ class LoopBodies {
       return llvm::createStringError(
           fmt::format("unknown code object id {}", edge.code_object_id));
     }
-    auto vaddrs = obj->inst_vaddrs(edge.target_addr, edge.source_addr);
+    auto vaddrs = obj->try_inst_vaddrs(edge.target_addr, edge.source_addr);
     if (!vaddrs) return vaddrs.takeError();
     LoopBody body;
     body.reserve(vaddrs->size());
     for (uint64_t vaddr : *vaddrs) {
-      auto text = obj->text_at(vaddr);
+      auto text = obj->try_text_at(vaddr);
       if (!text) return text.takeError();
-      auto kind = obj->kind_at(vaddr);
+      auto kind = obj->try_kind_at(vaddr);
       if (!kind) return kind.takeError();
       body.push_back({vaddr, std::move(*text), *kind});
     }
@@ -283,7 +315,7 @@ class InstTexts {
       return llvm::createStringError(
           fmt::format("unknown code object id {}", pc.code_object_id));
     }
-    auto text = obj->text_at(pc.address);
+    auto text = obj->try_text_at(pc.address);
     if (!text) return text.takeError();
     auto [it, inserted] = listed.try_emplace(key, std::move(*text));
     (void)inserted;
@@ -464,7 +496,7 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
                    const rocprofiler_thread_trace_decoder_pc_t& pc) {
         const auto* obj = disas->find_code_object(pc.code_object_id);
         if (!obj) return InstKind{};
-        auto kind = obj->kind_at(pc.address);
+        auto kind = obj->try_kind_at(pc.address);
         if (!kind) {
           record_decode_error(kind.takeError());
           return InstKind{};
@@ -566,7 +598,7 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
 
   if (run_options.decode_all_insts) {
     PHASE_TIMER("decode_all_insts");
-    if (auto err = disas->decode_all()) {
+    if (auto err = disas->try_decode_all()) {
       writef(summary.diagnostics, "error: {}: code object decode failed: {}\n",
              att_path.path, llvm::toString(std::move(err)));
       summary.failure = TraceSummary::Failure::CodeObjectDecode;

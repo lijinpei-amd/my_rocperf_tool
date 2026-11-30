@@ -88,7 +88,7 @@ void LoopProfile::add_passes(const wave_t& wave, uint64_t wave_index,
     const size_t index = body_dword(edge, inst.pc.address);
     auto& dword = dwords[index];
     dword.count++;
-    dword.duration += inst.duration;
+    dword.duration += duration_cycles(inst);
     dword.stall += inst.stall;
     dword.idle += idle;
     dword.issue += issue_cycles(inst);

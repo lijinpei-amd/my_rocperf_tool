@@ -451,5 +451,42 @@ TEST(DetectLoopsTest, NullGapAfterInnerBranchPreservesSharedHeaderOuterPasses) {
   }
 }
 
+// Shared-header nested loop whose inner closing branch (0x10c) is laid out
+// after the outer closing branch (0x108): the inner back-edge jumping back to
+// 0x100 must not flush the enclosing outer loop (which still runs 2 passes of
+// 14 records / 56 cycles = 28 cycles/pass).
+TEST(DetectLoopsTest, InnerBackEdgeAfterOuterBranchDoesNotFlushOuterLoop) {
+  constexpr uint64_t kSharedHeader = 0x100;
+  constexpr uint64_t kBodyInst = 0x104;
+  constexpr uint64_t kOuterBranch = 0x108;
+  constexpr uint64_t kInnerBranch = 0x10c;
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kSharedHeader};
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kSharedHeader};
+
+  WaveBuilder builder;
+  for (int outer = 0; outer < 2; ++outer) {
+    for (int inner = 0; inner < 3; ++inner) {
+      builder.inst(kSharedHeader, kSalu)
+          .inst(kBodyInst, kSalu)
+          .inst(kInnerBranch, inner < 2 ? kJump : kNext);
+    }
+    builder.inst(kOuterBranch, outer < 1 ? kJump : kNext);
+  }
+
+  auto info = detect_loops(builder.wave());
+  const DetectedLoop* outer_loop = nullptr;
+  const DetectedLoop* inner_loop = nullptr;
+  for (const auto& loop : info.loops) {
+    if (loop.back_edge == kOuter) outer_loop = &loop;
+    if (loop.back_edge == kInner) inner_loop = &loop;
+  }
+  ASSERT_NE(outer_loop, nullptr);
+  ASSERT_NE(inner_loop, nullptr);
+
+  EXPECT_EQ(outer_loop->stats.iteration_count, 2u);
+  EXPECT_EQ(outer_loop->stats.total_inst_count, 14u);
+  EXPECT_EQ(outer_loop->stats.total_duration, 14u * kDuration);
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool

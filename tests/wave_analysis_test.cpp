@@ -885,5 +885,62 @@ TEST(WaveAnalysisTest, SamePcBranchesCoexistWithBarrierPairAndNullPc) {
   EXPECT_EQ(result.wave_loops[0].loops[0].stats.total_duration, 12u);
 }
 
+TEST(WaveAnalysisTest,
+     NegativeMergedBarrierDurationPreservesDiagnosticAndDoesNotWrapTotals) {
+  constexpr uint64_t kBarrierPc = kLoopHeader;
+  KindTable table{{{kBarrierPc, kBarrierKind}}};
+
+  WaveBuilder b;
+  // Pass 0: contiguous classic-barrier MESSAGE (dur=4) + IMMED (dur=-8) merges
+  // to signed duration -4, followed by loop branch taken.
+  b.at(kBarrierPc, kMessage, /*time=*/0, /*duration=*/4, /*stall=*/0)
+      .at(kBarrierPc, kImmed, /*time=*/4, /*duration=*/-8, /*stall=*/0)
+      .at(kLoopBranch, kJump, /*time=*/10, /*duration=*/4, /*stall=*/0)
+      // Pass 1: healthy barrier (dur=6) + branch not taken.
+      .at(kBarrierPc, kMessage, /*time=*/20, /*duration=*/2, /*stall=*/0)
+      .at(kBarrierPc, kImmed, /*time=*/22, /*duration=*/4, /*stall=*/0)
+      .at(kLoopBranch, kNext, /*time=*/30, /*duration=*/4, /*stall=*/0);
+
+  WaveAnalysisOptions options;
+  options.duration_check = DurationCheck::Warn;
+  options.detect_loops = true;
+  options.inst_profile = InstProfileKind::Static;
+  options.aggregate = AggregateScope::All;
+
+  WaveAnalysis analysis(options, table.classifier());
+  analysis.add_wave(b.wave());
+  auto result = std::move(analysis).finish();
+
+  // Signed merged duration (-4) is preserved for the DurationBelowStall
+  // diagnostic.
+  ASSERT_EQ(result.diagnostics.size(), 1u);
+  const auto* diag = std::get_if<DurationBelowStall>(&result.diagnostics[0]);
+  ASSERT_NE(diag, nullptr);
+  EXPECT_EQ(diag->pc.address, kBarrierPc);
+  EXPECT_EQ(diag->duration, -4);
+  EXPECT_EQ(diag->stall, 0u);
+
+  // Unsigned totals clamp negative duration to 0 instead of wrapping to
+  // UINT64_MAX - 3: pass 0 barrier adds 0, pass 1 barrier adds 6.
+  ASSERT_TRUE(result.inst_profile.has_value());
+  auto groups = std::move(*result.inst_profile).groups();
+  ASSERT_EQ(groups.size(), 1u);
+  ASSERT_EQ(groups[0].rows.size(), 2u);
+  EXPECT_EQ(groups[0].rows[0].pc.address, kBarrierPc);
+  EXPECT_EQ(groups[0].rows[0].sums.n, 2u);
+  EXPECT_EQ(groups[0].rows[0].sums.dur, 6u);
+  EXPECT_EQ(groups[0].rows[1].pc.address, kLoopBranch);
+  EXPECT_EQ(groups[0].rows[1].sums.dur, 8u);
+
+  // Loop detection and LoopProfile also clamp negative duration to 0 (total
+  // loop duration = 0 + 4 + 6 + 4 = 14).
+  ASSERT_EQ(result.wave_loops.size(), 1u);
+  ASSERT_EQ(result.wave_loops[0].loops.size(), 1u);
+  EXPECT_EQ(result.wave_loops[0].loops[0].stats.total_duration, 14u);
+  auto body = list_body(kLoop, table.kinds);
+  auto metrics = loop_metrics(result, body);
+  EXPECT_EQ(row_at(metrics, kBarrierPc).dur, 6u);
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool

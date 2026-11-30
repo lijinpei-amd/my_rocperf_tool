@@ -86,36 +86,49 @@ class SubTargetContext;
 // nothing downstream needs the object's runtime load address.
 //
 // The per-vaddr queries take the vaddr of an instruction's first byte in one
-// of the object's .text sections and return a checked llvm::Expected error if
-// the vaddr is invalid or the section fails to decode. A dword-aligned section
-// is decoded whole on its first query, after which a query costs a section
-// bounds check and a slot index. Not thread-safe; see Disassembler.
+// of the object's .text sections. The `try_*` methods return checked
+// llvm::Expected results; the original unchecked entry points preserve ABI
+// compatibility as wrappers that terminate fatally on decode/address errors.
+// A dword-aligned section is decoded whole on its first query, after which a
+// query costs a section bounds check and a slot index. Not thread-safe; see
+// Disassembler.
 class ObjectFileInfo {
  public:
   ObjectFileInfo(ObjectFileInfo&&);
   ~ObjectFileInfo();
 
+  // Whether `vaddr` falls inside a non-empty .text section of this object.
+  bool contains(uint64_t vaddr) const;
+
+  // Checked queries returning an llvm::Error if `vaddr` is invalid or its
+  // section fails to decode.
+  llvm::Expected<uint32_t> try_size_at(uint64_t vaddr) const;
+  llvm::Expected<InstKind> try_kind_at(uint64_t vaddr) const;
+  llvm::Expected<std::string> try_text_at(uint64_t vaddr) const;
+  llvm::Expected<size_t> try_copy_text_at(
+      uint64_t vaddr, llvm::MutableArrayRef<char> buf) const;
+  llvm::Expected<std::vector<uint64_t>> try_inst_vaddrs(uint64_t first,
+                                                        uint64_t last) const;
+
+  // ABI-preserving wrappers over the checked `try_*` methods above.
   // Encoded size in bytes: 4, or more for an instruction that carries a
   // literal or a 64-bit encoding.
-  llvm::Expected<uint32_t> size_at(uint64_t vaddr) const;
+  uint32_t size_at(uint64_t vaddr) const;
   // The class comes from the opcode; an MFMA's cycles come from this ISA's
   // LLVM scheduling model, resolved for the instruction's operands.
-  llvm::Expected<InstKind> kind_at(uint64_t vaddr) const;
+  InstKind kind_at(uint64_t vaddr) const;
   // The instruction as LLVM prints it, trimmed. The trace decoder classifies
   // instructions by this text, so its exact bytes are part of the contract.
-  llvm::Expected<std::string> text_at(uint64_t vaddr) const;
+  std::string text_at(uint64_t vaddr) const;
   // The same text, copied into `buf` only if it fits. Returns its length
   // either way, so a caller can grow its buffer and ask again without a heap
   // allocation per instruction.
-  llvm::Expected<size_t> copy_text_at(uint64_t vaddr,
-                                      llvm::MutableArrayRef<char> buf) const;
+  size_t copy_text_at(uint64_t vaddr, llvm::MutableArrayRef<char> buf) const;
 
   // The vaddrs of the instructions starting in [first, last], in order,
   // walking from the one at `first`. Empty unless a single .text section
-  // holds both ends; returns an error if that section fails to decode or
-  // `first` is not an instruction start.
-  llvm::Expected<std::vector<uint64_t>> inst_vaddrs(uint64_t first,
-                                                    uint64_t last) const;
+  // holds both ends.
+  std::vector<uint64_t> inst_vaddrs(uint64_t first, uint64_t last) const;
 
  private:
   friend class Disassembler;
@@ -184,7 +197,10 @@ class Disassembler {
 
   // Decodes every .text section of every code object now instead of on its
   // first query, returning the first section decode error encountered.
-  llvm::Error decode_all() const;
+  llvm::Error try_decode_all() const;
+
+  // ABI-preserving wrapper over try_decode_all(); terminates fatally on error.
+  void decode_all() const;
 
  private:
   friend class ObjectFileInfo;

@@ -65,6 +65,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
 
   // Pass 2: accumulate stats, flushing on each loop pass boundary.
   int64_t last_time = wave.begin_time;
+  std::optional<BackEdge> prev_taken_back_edge;
 
   for (size_t i = 0; i < wave.instructions_size; i++) {
     const auto& inst = wave.instructions_array[i];
@@ -76,6 +77,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
       for (auto& [_, active] : active_iters) {
         if (active.prev_at_closing_branch) active.prev_in_body = false;
       }
+      prev_taken_back_edge.reset();
       continue;
     }
 
@@ -98,14 +100,19 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
 
       // If an earlier exit bypassed the closing branch, re-entering the loop
       // header from outside closes that pending pass before counting the new
-      // header execution.
-      if (!active.prev_in_body && inst.pc.address == edge.target_addr &&
+      // header execution. Another loop's taken back-edge jumping to a shared
+      // header (such as an inner closing branch placed after the outer closing
+      // branch) does not complete this loop's pass.
+      const bool from_other_back_edge =
+          prev_taken_back_edge && !(*prev_taken_back_edge == edge);
+      if (!active.prev_in_body && !from_other_back_edge &&
+          inst.pc.address == edge.target_addr &&
           active.stats.total_inst_count > 0) {
         flush(edge, active.stats);
       }
 
       active.stats.total_inst_count++;
-      active.stats.total_duration += inst.duration;
+      active.stats.total_duration += duration_cycles(inst);
       active.stats.total_stall += inst.stall;
       active.stats.total_idle += idle;
 
@@ -118,6 +125,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
         active.prev_at_closing_branch = (inst.pc.address == edge.source_addr);
       }
     }
+    prev_taken_back_edge = taken_back_edge;
   }
 
   // Flush any remaining nonempty active pass (e.g. a trailing partial pass or

@@ -77,7 +77,7 @@ std::vector<MfmaShadowOverlap> InstProfile::add_wave(const wave_t& wave,
     }
     auto& sums = row.sums;
     sums.n++;
-    sums.dur += inst.duration;
+    sums.dur += duration_cycles(inst);
     sums.stall += inst.stall;
     sums.idle += compute_idle(inst, last_time);
     sums.issue += issue_cycles(inst);

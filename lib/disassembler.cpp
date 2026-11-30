@@ -428,25 +428,33 @@ llvm::Expected<const ObjectFileInfo::Slot*> ObjectFileInfo::slot_at(
   return &slot;
 }
 
-llvm::Expected<uint32_t> ObjectFileInfo::size_at(uint64_t vaddr) const {
+bool ObjectFileInfo::contains(uint64_t vaddr) const {
+  if (LLVM_LIKELY(hot_section && hot_section->contains(vaddr))) return true;
+  Section* sec = find_section(vaddr);
+  if (!sec) return false;
+  hot_section = sec;
+  return true;
+}
+
+llvm::Expected<uint32_t> ObjectFileInfo::try_size_at(uint64_t vaddr) const {
   auto slot = slot_at(vaddr);
   if (!slot) return slot.takeError();
   return (*slot)->inst_size;
 }
 
-llvm::Expected<InstKind> ObjectFileInfo::kind_at(uint64_t vaddr) const {
+llvm::Expected<InstKind> ObjectFileInfo::try_kind_at(uint64_t vaddr) const {
   auto slot = slot_at(vaddr);
   if (!slot) return slot.takeError();
   return sub_target_ctx->kind_of((*slot)->inst);
 }
 
-llvm::Expected<std::string> ObjectFileInfo::text_at(uint64_t vaddr) const {
+llvm::Expected<std::string> ObjectFileInfo::try_text_at(uint64_t vaddr) const {
   auto slot = slot_at(vaddr);
   if (!slot) return slot.takeError();
   return sub_target_ctx->print_inst((*slot)->inst).str();
 }
 
-llvm::Expected<size_t> ObjectFileInfo::copy_text_at(
+llvm::Expected<size_t> ObjectFileInfo::try_copy_text_at(
     uint64_t vaddr, llvm::MutableArrayRef<char> buf) const {
   auto slot = slot_at(vaddr);
   if (!slot) return slot.takeError();
@@ -456,7 +464,7 @@ llvm::Expected<size_t> ObjectFileInfo::copy_text_at(
   return text.size();
 }
 
-llvm::Expected<std::vector<uint64_t>> ObjectFileInfo::inst_vaddrs(
+llvm::Expected<std::vector<uint64_t>> ObjectFileInfo::try_inst_vaddrs(
     uint64_t first, uint64_t last) const {
   std::vector<uint64_t> vaddrs;
   Section* sec = find_section(first);
@@ -472,6 +480,38 @@ llvm::Expected<std::vector<uint64_t>> ObjectFileInfo::inst_vaddrs(
     vaddr += (*slot)->inst_size;
   }
   return vaddrs;
+}
+
+namespace {
+template <typename T>
+T unwrap_or_fatal(llvm::Expected<T> val) {
+  if (!val)
+    llvm::report_fatal_error(llvm::Twine(llvm::toString(val.takeError())),
+                             /*GenCrashDiag=*/false);
+  return std::move(*val);
+}
+}  // namespace
+
+uint32_t ObjectFileInfo::size_at(uint64_t vaddr) const {
+  return unwrap_or_fatal(try_size_at(vaddr));
+}
+
+InstKind ObjectFileInfo::kind_at(uint64_t vaddr) const {
+  return unwrap_or_fatal(try_kind_at(vaddr));
+}
+
+std::string ObjectFileInfo::text_at(uint64_t vaddr) const {
+  return unwrap_or_fatal(try_text_at(vaddr));
+}
+
+size_t ObjectFileInfo::copy_text_at(uint64_t vaddr,
+                                    llvm::MutableArrayRef<char> buf) const {
+  return unwrap_or_fatal(try_copy_text_at(vaddr, buf));
+}
+
+std::vector<uint64_t> ObjectFileInfo::inst_vaddrs(uint64_t first,
+                                                  uint64_t last) const {
+  return unwrap_or_fatal(try_inst_vaddrs(first, last));
 }
 
 llvm::Error ObjectFileInfo::decode_all_sections() const {
@@ -572,7 +612,7 @@ const ObjectFileInfo* Disassembler::find_code_object(uint64_t id) const {
   return it != object_files.end() ? &it->second : nullptr;
 }
 
-llvm::Error Disassembler::decode_all() const {
+llvm::Error Disassembler::try_decode_all() const {
   // Decode in deterministic code-object-id order so the first error reported
   // does not depend on unordered_map iteration order.
   std::vector<uint64_t> ids;
@@ -583,6 +623,12 @@ llvm::Error Disassembler::decode_all() const {
     if (auto err = object_files.at(id).decode_all_sections()) return err;
   }
   return llvm::Error::success();
+}
+
+void Disassembler::decode_all() const {
+  if (auto err = try_decode_all())
+    llvm::report_fatal_error(llvm::Twine(llvm::toString(std::move(err))),
+                             /*GenCrashDiag=*/false);
 }
 
 const SubTargetContext& Disassembler::get_sub_target_context(

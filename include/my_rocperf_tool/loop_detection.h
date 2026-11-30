@@ -72,6 +72,13 @@ inline uint32_t compute_idle(
   return idle;
 }
 
+/// Non-negative duration cycles for unsigned totals. Preserves negative signed
+/// durations on the record itself for DurationBelowStall diagnostics.
+inline uint64_t duration_cycles(
+    const rocprofiler_thread_trace_decoder_inst_t& inst) {
+  return inst.duration > 0 ? static_cast<uint64_t>(inst.duration) : 0;
+}
+
 /// Returns true if this instruction should be skipped (null PC).
 inline bool is_null_pc(const rocprofiler_thread_trace_decoder_inst_t& inst) {
   return inst.pc.code_object_id == 0 && inst.pc.address == 0;
