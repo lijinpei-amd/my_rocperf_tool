@@ -764,14 +764,9 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       const auto& inst = wave.instructions_array[i];
       if (is_null_pc(inst)) {
         if (inst.category != ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT) {
-          // A WAVE_NOT_FINISHED sentinel (>= INST_LAST) or an incomplete wave
-          // marks a cutoff; never promote its pending detours to confirmed
-          // exits.
-          if (wave_complete &&
-              inst.category < ROCPROFILER_THREAD_TRACE_DECODER_INST_LAST) {
-            for (auto& [header, pe] : pending_exits)
-              flush_pending_exit(header, pe, wave_end_exit_passes);
-          }
+          // An interior unattributed record or WAVE_NOT_FINISHED cutoff breaks
+          // active pass continuity; never promote its pending detours to
+          // wave-end exit passes (reserved strictly for actual wave end).
           pending_exits.clear();
           probing_headers.clear();
           seen_exit.clear();
@@ -991,7 +986,18 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
           const HeaderKey header{edge.code_object_id, edge.target_addr};
           if (pass_states.count(header) == 0) {
             if (header_seen_or_started.count(header) != 0) {
-              if (taken && *taken == edge) pending_exits.erase(header);
+              if (taken && *taken == edge) {
+                if (auto p_it = pending_exits.find(header);
+                    p_it != pending_exits.end()) {
+                  const auto& prev_exited = p_it->second.seen_exit;
+                  if (std::find(prev_exited.begin(), prev_exited.end(), edge) ==
+                      prev_exited.end()) {
+                    for (const auto& prev_edge : prev_exited)
+                      exits_into.insert({prev_edge, edge});
+                  }
+                  pending_exits.erase(p_it);
+                }
+              }
               continue;
             }
             // Wave started mid-loop before ever seeing `header`; open an

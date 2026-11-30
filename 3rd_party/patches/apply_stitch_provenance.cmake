@@ -147,6 +147,11 @@ inline bool can_emit_msg_line(const assemblyLinePtr& cur)
            s.find(\"s_wakeup_barrier\") == 0;
 }
 
+inline bool is_direct_call_line(const assemblyLinePtr& cur)
+{
+    return cur && cur->line.find(\"s_call\") == 0 && bValid(cur->to_line);
+}
+
 inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
 {
     if (!cur) return false;
@@ -154,9 +159,10 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
         !bValid(cur->to_line))
         return true;
     const auto& s = cur->line;
+    if (s.find(\"s_call\") == 0) return !bValid(cur->to_line);
     return s.find(\"s_setpc\") == 0 || s.find(\"s_set_pc\") == 0 ||
            s.find(\"s_swappc\") == 0 || s.find(\"s_swap_pc\") == 0 ||
-           s.find(\"s_call\") == 0 || s.find(\"s_rfe\") == 0;
+           s.find(\"s_rfe\") == 0;
 }
 }  // namespace")
   _apply_unique_replace(_src "${_old_1}" "${_new_1}" "observer-registration")
@@ -431,26 +437,26 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
         uint64_t chain_id = 0;
         size_t count = 0;
     };
-    struct Gfx9SuffixBounds
+    struct Gfx9StopBounds
     {
         bool bounded = false;
+        bool stop_is_endpgm = false;
+        assemblyLinePtr stop_la = nullptr;
         size_t min_tok = 0;
         size_t max_tok = 0;
         size_t max_msg = 0;
     };
     uint64_t next_gfx9_barrier_chain_id = 1;
     std::unordered_map<pcinfo_t, Gfx9BarrierChainInfo> gfx9_barrier_chain_cache;
-    std::unordered_map<pcinfo_t, Gfx9SuffixBounds> gfx9_suffix_bounds_cache;
+    std::unordered_map<pcinfo_t, Gfx9StopBounds> gfx9_stop_bounds_cache;
     std::unordered_map<RunEndKey, RunEndCache, RunEndKeyHash> gfx9_run_end_cache;
     bool gfx9_index_built = false;
+    std::vector<uint8_t> gfx9_has_pc;
     std::vector<size_t> gfx9_next_stop;
     std::vector<size_t> gfx9_tok_rank;
     std::vector<size_t> gfx9_tok_idx_of_rank;
     std::vector<size_t> gfx9_pair_starts;
-    std::vector<size_t> gfx9_non_trap_rem;
-    std::vector<size_t> gfx9_msg_rem;
-    bool gfx9_has_anchor_or_wnf = false;
-    size_t gfx9_last_anchor_or_wnf = 0;
+    std::vector<size_t> gfx9_msg_at_rank;
 
     auto explicit_pc_at = [&](int idx) -> std::optional<pcinfo_t>
     {
@@ -589,44 +595,46 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
         return info;
     };
 
-    auto get_gfx9_suffix_bounds = [&](const assemblyLinePtr& start_la) -> Gfx9SuffixBounds
+    auto get_gfx9_stop_bounds = [&](const assemblyLinePtr& start_la) -> Gfx9StopBounds
     {
-        if (!start_la) return Gfx9SuffixBounds{};
-        if (auto c_it = gfx9_suffix_bounds_cache.find(start_la->addr);
-            c_it != gfx9_suffix_bounds_cache.end())
+        if (!start_la) return Gfx9StopBounds{};
+        if (auto c_it = gfx9_stop_bounds_cache.find(start_la->addr);
+            c_it != gfx9_stop_bounds_cache.end())
             return c_it->second;
         std::vector<assemblyLinePtr> lines;
         std::unordered_set<pcinfo_t> in_walk;
         assemblyLinePtr cur = start_la;
-        Gfx9SuffixBounds bounds{};
+        Gfx9StopBounds bounds{};
         for (;;)
         {
             if (!cur)
             {
-                bounds = Gfx9SuffixBounds{};
+                bounds = Gfx9StopBounds{};
                 break;
             }
-            if (auto c_it = gfx9_suffix_bounds_cache.find(cur->addr);
-                c_it != gfx9_suffix_bounds_cache.end())
+            if (auto c_it = gfx9_stop_bounds_cache.find(cur->addr);
+                c_it != gfx9_stop_bounds_cache.end())
             {
                 bounds = c_it->second;
                 break;
             }
             if (cur->line.find(\"s_endpgm\") == 0)
             {
-                bounds = Gfx9SuffixBounds{true, 1, 1, 1};
-                gfx9_suffix_bounds_cache[cur->addr] = bounds;
+                bounds = Gfx9StopBounds{true, true, cur, 0, 0, 0};
+                gfx9_stop_bounds_cache[cur->addr] = bounds;
                 break;
             }
-            if (cur->cat == InstCategory::BRANCH || is_indirect_transfer_line(cur, 0))
+            if (!is_skipped_category(cur->cat) &&
+                ((cur->cat != InstCategory::GFX9_BARRIER && cur->cat != InstCategory::IMMED) ||
+                 is_indirect_transfer_line(cur, 0) || is_direct_call_line(cur)))
             {
-                bounds = Gfx9SuffixBounds{};
-                gfx9_suffix_bounds_cache[cur->addr] = bounds;
+                bounds = Gfx9StopBounds{true, false, cur, 0, 0, 0};
+                gfx9_stop_bounds_cache[cur->addr] = bounds;
                 break;
             }
             if (!in_walk.insert(cur->addr).second)
             {
-                bounds = Gfx9SuffixBounds{};
+                bounds = Gfx9StopBounds{};
                 break;
             }
             lines.push_back(cur);
@@ -650,7 +658,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                     if (can_emit_msg_line(ln)) bounds.max_msg += 1;
                 }
             }
-            gfx9_suffix_bounds_cache[ln->addr] = bounds;
+            gfx9_stop_bounds_cache[ln->addr] = bounds;
         }
         return bounds;
     };
@@ -661,31 +669,11 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
         {
             gfx9_index_built = true;
             const size_t n_inst = insts.size();
-            std::vector<uint8_t> has_pc(n_inst, 0);
+            gfx9_has_pc.assign(n_inst, 0);
             for (size_t i = 0; i < n_inst; ++i)
-                if (bValid(insts.at(i).pc)) has_pc[i] = 1;
+                if (bValid(insts.at(i).pc)) gfx9_has_pc[i] = 1;
             for (const auto& entry : wave.pc_infos)
-                if (entry.first < n_inst) has_pc[entry.first] = 1;
-            gfx9_has_anchor_or_wnf = false;
-            gfx9_last_anchor_or_wnf = 0;
-            gfx9_non_trap_rem.assign(n_inst + 1, 0);
-            gfx9_msg_rem.assign(n_inst + 1, 0);
-            for (size_t i = n_inst; i-- > 0;)
-            {
-                const auto cat = insts.at(i).category;
-                if (has_pc[i] || cat == WaveInstCategory::WAVE_NOT_FINISHED)
-                {
-                    if (!gfx9_has_anchor_or_wnf)
-                    {
-                        gfx9_has_anchor_or_wnf = true;
-                        gfx9_last_anchor_or_wnf = i;
-                    }
-                }
-                gfx9_non_trap_rem[i] =
-                    gfx9_non_trap_rem[i + 1] +
-                    (cat != WaveInstCategory::TRAP && cat != WaveInstCategory::WAVE_NOT_FINISHED ? 1 : 0);
-                gfx9_msg_rem[i] = gfx9_msg_rem[i + 1] + (cat == WaveInstCategory::MSG ? 1 : 0);
-            }
+                if (entry.first < n_inst) gfx9_has_pc[entry.first] = 1;
             gfx9_tok_rank.assign(n_inst + 1, 0);
             gfx9_tok_idx_of_rank.clear();
             for (size_t i = 0; i < n_inst; ++i)
@@ -697,14 +685,17 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
             }
             const size_t n_tok = gfx9_tok_idx_of_rank.size();
             gfx9_pair_starts.assign(n_tok + 1, 0);
+            gfx9_msg_at_rank.assign(n_tok + 1, 0);
             for (size_t r = 0; r < n_tok; ++r)
             {
+                const size_t t = gfx9_tok_idx_of_rank[r];
+                gfx9_msg_at_rank[r + 1] =
+                    gfx9_msg_at_rank[r] + (insts.at(t).category == WaveInstCategory::MSG ? 1 : 0);
                 bool pairable = false;
                 if (r + 1 < n_tok)
                 {
-                    const size_t t = gfx9_tok_idx_of_rank[r];
                     const size_t t2 = gfx9_tok_idx_of_rank[r + 1];
-                    if (t2 == t + 1 && !has_pc[t2] &&
+                    if (t2 == t + 1 && !gfx9_has_pc[t2] &&
                         insts.at(t).category == WaveInstCategory::MSG &&
                         insts.at(t2).category == WaveInstCategory::IMMED &&
                         insts.at(t2).time == insts.at(t).time + static_cast<int64_t>(insts.at(t).duration))
@@ -720,7 +711,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                 const auto cat = insts.at(i).category;
                 if ((cat != WaveInstCategory::MSG && cat != WaveInstCategory::IMMED &&
                      cat != WaveInstCategory::TRAP) ||
-                    has_pc[i])
+                    gfx9_has_pc[i])
                     stop = i;
             }
         }
@@ -921,61 +912,154 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                                         }
                                         else
                                         {
-                                            const size_t first_exit_idx = gfx9_rank_to_idx(r_lo, end_idx);
-                                            if (wave.bIsComplete &&
-                                                (!gfx9_has_anchor_or_wnf ||
-                                                 first_exit_idx > gfx9_last_anchor_or_wnf))
+                                            const Gfx9StopBounds eb = get_gfx9_stop_bounds(bchain.end_la);
+                                            if (eb.bounded && eb.stop_la)
                                             {
-                                                const Gfx9SuffixBounds eb = get_gfx9_suffix_bounds(bchain.end_la);
-                                                if (eb.bounded)
+                                                bool has_tok_bound = false;
+                                                bool impossible = false;
+                                                size_t need_min = 0;
+                                                size_t need_max = ~size_t{0};
+                                                size_t need_msg = ~size_t{0};
+                                                if (end_idx < insts.size() && gfx9_has_pc[end_idx])
                                                 {
-                                                    // Clamp r_hi: need gfx9_non_trap_rem[idx(r)] >= eb.min_tok.
-                                                    if (gfx9_non_trap_rem[gfx9_rank_to_idx(r_lo, end_idx)] <
-                                                        eb.min_tok)
+                                                    if (auto anchor = explicit_pc_at(static_cast<int>(end_idx)))
+                                                    {
+                                                        assemblyLinePtr anchor_la = nullptr;
+                                                        try
+                                                        {
+                                                            anchor_la = pctranslator->getcode(*anchor);
+                                                            while (anchor_la && is_skipped_category(anchor_la->cat))
+                                                                anchor_la = gfx9_next_code(anchor_la, false);
+                                                        }
+                                                        catch (...)
+                                                        {
+                                                            anchor_la = nullptr;
+                                                        }
+                                                        if (anchor_la)
+                                                        {
+                                                            if (anchor_la->addr.code_object_id ==
+                                                                    eb.stop_la->addr.code_object_id &&
+                                                                anchor_la->addr.address == eb.stop_la->addr.address)
+                                                            {
+                                                                has_tok_bound = true;
+                                                                need_min = eb.min_tok;
+                                                                need_max = eb.max_tok;
+                                                                need_msg = eb.max_msg;
+                                                            }
+                                                            else
+                                                            {
+                                                                const Gfx9StopBounds ab =
+                                                                    get_gfx9_stop_bounds(anchor_la);
+                                                                if (ab.bounded && ab.stop_la &&
+                                                                    ab.stop_la->addr.code_object_id ==
+                                                                        eb.stop_la->addr.code_object_id &&
+                                                                    ab.stop_la->addr.address ==
+                                                                        eb.stop_la->addr.address &&
+                                                                    ab.min_tok <= eb.min_tok &&
+                                                                    ab.max_tok <= eb.max_tok &&
+                                                                    ab.max_msg <= eb.max_msg)
+                                                                {
+                                                                    has_tok_bound = true;
+                                                                    need_min = eb.min_tok - ab.min_tok;
+                                                                    need_max = eb.max_tok - ab.max_tok;
+                                                                    need_msg = eb.max_msg - ab.max_msg;
+                                                                    if (anchor_la->cat == InstCategory::GFX9_BARRIER &&
+                                                                        insts.at(end_idx).category ==
+                                                                            WaveInstCategory::IMMED)
+                                                                    {
+                                                                        need_max += 1;
+                                                                        need_msg += 1;
+                                                                    }
+                                                                }
+                                                                else if (!is_indirect_transfer_line(eb.stop_la, 0))
+                                                                {
+                                                                    impossible = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                else if (end_idx < insts.size() &&
+                                                         insts.at(end_idx).category !=
+                                                             WaveInstCategory::WAVE_NOT_FINISHED)
+                                                {
+                                                    if (eb.stop_is_endpgm)
+                                                    {
+                                                        impossible = true;
+                                                    }
+                                                    else if (eb.stop_la->cat == InstCategory::BRANCH ||
+                                                             is_direct_call_line(eb.stop_la))
+                                                    {
+                                                        has_tok_bound = true;
+                                                        need_min = eb.min_tok;
+                                                        need_max = eb.max_tok;
+                                                        need_msg = eb.max_msg;
+                                                    }
+                                                    else if (!is_indirect_transfer_line(eb.stop_la, 0))
+                                                    {
+                                                        has_tok_bound = true;
+                                                        need_min = eb.min_tok > 0 ? (eb.min_tok - 1) : 0;
+                                                        need_max = eb.max_tok + 1;
+                                                        need_msg = eb.max_msg;
+                                                    }
+                                                }
+                                                else if (end_idx >= insts.size() && wave.bIsComplete)
+                                                {
+                                                    if (eb.stop_is_endpgm)
+                                                    {
+                                                        has_tok_bound = true;
+                                                        need_min = eb.min_tok + 1;
+                                                        need_max = eb.max_tok + 1;
+                                                        need_msg = eb.max_msg + 1;
+                                                    }
+                                                    else if (!is_indirect_transfer_line(eb.stop_la, 0))
+                                                    {
+                                                        impossible = true;
+                                                    }
+                                                }
+                                                else
+                                                {
+                                                    if (eb.stop_is_endpgm)
+                                                    {
+                                                        has_tok_bound = true;
+                                                        need_min = 0;
+                                                        need_max = eb.max_tok + 1;
+                                                        need_msg = eb.max_msg + 1;
+                                                    }
+                                                    else if (!is_indirect_transfer_line(eb.stop_la, 0))
+                                                    {
+                                                        has_tok_bound = true;
+                                                        need_min = 0;
+                                                        need_max = eb.max_tok + 1;
+                                                        need_msg = eb.max_msg;
+                                                    }
+                                                }
+
+                                                if (impossible)
+                                                {
+                                                    r_lo = r_hi + 1;
+                                                }
+                                                else if (has_tok_bound)
+                                                {
+                                                    if (need_min > r_end)
                                                     {
                                                         r_lo = r_hi + 1;
                                                     }
                                                     else
                                                     {
-                                                        size_t blo = r_lo;
-                                                        size_t bhi = r_hi;
-                                                        while (blo < bhi)
+                                                        r_hi = std::min(r_hi, r_end - need_min);
+                                                        if (r_end > need_max)
+                                                            r_lo = std::max(r_lo, r_end - need_max);
+                                                        if (r_lo <= r_hi && gfx9_msg_at_rank[r_end] > need_msg)
                                                         {
-                                                            const size_t bmid = blo + (bhi - blo + 1) / 2;
-                                                            if (gfx9_non_trap_rem[gfx9_rank_to_idx(bmid, end_idx)] >=
-                                                                eb.min_tok)
-                                                                blo = bmid;
-                                                            else
-                                                                bhi = bmid - 1;
-                                                        }
-                                                        r_hi = blo;
-                                                    }
-                                                    // Clamp r_lo: need gfx9_non_trap_rem[idx(r)] <= eb.max_tok
-                                                    // and gfx9_msg_rem[idx(r)] <= eb.max_msg.
-                                                    if (r_lo <= r_hi)
-                                                    {
-                                                        const size_t hi_idx = gfx9_rank_to_idx(r_hi, end_idx);
-                                                        if (gfx9_non_trap_rem[hi_idx] > eb.max_tok ||
-                                                            gfx9_msg_rem[hi_idx] > eb.max_msg)
-                                                        {
-                                                            r_lo = r_hi + 1;
-                                                        }
-                                                        else
-                                                        {
-                                                            size_t blo = r_lo;
-                                                            size_t bhi = r_hi;
-                                                            while (blo < bhi)
-                                                            {
-                                                                const size_t bmid = blo + (bhi - blo) / 2;
-                                                                const size_t mid_idx =
-                                                                    gfx9_rank_to_idx(bmid, end_idx);
-                                                                if (gfx9_non_trap_rem[mid_idx] <= eb.max_tok &&
-                                                                    gfx9_msg_rem[mid_idx] <= eb.max_msg)
-                                                                    bhi = bmid;
-                                                                else
-                                                                    blo = bmid + 1;
-                                                            }
-                                                            r_lo = blo;
+                                                            const size_t min_prefix_msg =
+                                                                gfx9_msg_at_rank[r_end] - need_msg;
+                                                            auto it_m = std::lower_bound(
+                                                                gfx9_msg_at_rank.begin() + r_lo,
+                                                                gfx9_msg_at_rank.begin() + r_hi + 1,
+                                                                min_prefix_msg);
+                                                            r_lo = static_cast<size_t>(
+                                                                it_m - gfx9_msg_at_rank.begin());
                                                         }
                                                     }
                                                 }
@@ -1061,6 +1145,8 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                              (inst2cat != WaveInstCategory::MSG &&
                               (is_trivial_match(inst2cat, line2cat) ||
                                (line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP) ||
+                               (is_direct_call_line(la) &&
+                                (inst2cat == WaveInstCategory::SALU || inst2cat == WaveInstCategory::JUMP)) ||
                                (line2cat == InstCategory::MFMA_SCALE && inst2cat == WaveInstCategory::VALU))))
                     {
                         size_t next_idx = idx + 1;
@@ -1131,7 +1217,8 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                             if (!followed_indirect)
                             {
                                 auto next_la = gfx9_next_code(
-                                    la, line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP);
+                                    la, (line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP) ||
+                                            is_direct_call_line(la));
                                 frames.push_back(Gfx9Frame{key});
                                 idx = next_idx;
                                 la = std::move(next_la);
@@ -1581,7 +1668,8 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
 
                         prev_was_indirect_transfer = is_indirect_transfer_line(line, inst.category);
 
-                        if (line->cat == InstCategory::BRANCH && inst.category == WaveInstCategory::JUMP)
+                        if ((line->cat == InstCategory::BRANCH && inst.category == WaveInstCategory::JUMP) ||
+                            is_direct_call_line(line))
                         {
                             if (successor_needs_target(inst_index))
                             {
@@ -1759,6 +1847,9 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                     if (inst2cat == WaveInstCategory::MSG) return can_emit_msg(cur);
                     if (gfxip == 12 && inst2cat == WaveInstCategory::IMMED && is_msg_only_gfx12(cur))
                         return false;
+                    if (is_direct_call_line(cur) &&
+                        (inst2cat == WaveInstCategory::SALU || inst2cat == WaveInstCategory::JUMP))
+                        return true;
                     if (is_elaborate_match(inst2cat, cur->cat)) return true;
                     return gfxip == 12 && cur->cat == InstCategory::V_MOV_B64 &&
                            inst2cat == WaveInstCategory::VALU;
@@ -1779,17 +1870,6 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                     {
                         return false;
                     }
-                };
-                auto is_indirect_transfer = [](const assemblyLinePtr& cur, int inst2cat) -> bool
-                {
-                    if (!cur) return false;
-                    if (cur->cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP &&
-                        !bValid(cur->to_line))
-                        return true;
-                    const auto& s = cur->line;
-                    return s.find(\"s_setpc\") == 0 || s.find(\"s_set_pc\") == 0 ||
-                           s.find(\"s_swappc\") == 0 || s.find(\"s_swap_pc\") == 0 ||
-                           s.find(\"s_call\") == 0 || s.find(\"s_rfe\") == 0;
                 };
                 if (!immed_index_built)
                 {
@@ -2118,7 +2198,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                                 else
                                 {
                                     bool followed_indirect = false;
-                                    if (is_indirect_transfer(la, inst2cat))
+                                    if (is_indirect_transfer_line(la, inst2cat))
                                     {
                                         size_t target_idx = next_idx;
                                         while (target_idx < wave.instructions.size() &&
@@ -2172,7 +2252,8 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                                     if (!followed_indirect)
                                     {
                                         auto next_la = next_code(
-                                            la, line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP);
+                                            la, (line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP) ||
+                                                    is_direct_call_line(la));
                                         frames.push_back(WaitFrame{key});
                                         idx = next_idx;
                                         la = std::move(next_la);
@@ -2327,7 +2408,32 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
             }
         }
 
-        if (is_trivial_match(inst.category, line->cat))")
+        if (is_direct_call_line(line) &&
+            (inst.category == WaveInstCategory::SALU || inst.category == WaveInstCategory::JUMP))
+        {
+            next_failed_pc.reset();
+            if (successor_needs_target(inst_index + 1))
+            {
+                try
+                {
+                    next = pctranslator->jump(*line);
+                }
+                catch (...)
+                {
+                    notify_stitch_required_failure(bValid(line->to_line) ? line->to_line : line->addr);
+                    throw;
+                }
+            }
+            else if (gfxip == 12 && wave.exclude_barrier_wait && bValid(line->to_line))
+            {
+                next = gfx9_next_code(line, true);
+            }
+            else
+            {
+                next = nullptr;
+            }
+        }
+        else if (is_trivial_match(inst.category, line->cat))")
   _apply_unique_replace(_src "${_old_3c}" "${_new_3c}" "stitchWave-barrier-wait-lookahead")
 
   set(_old_3 "        else if (line->cat == InstCategory::BRANCH)
@@ -2404,14 +2510,53 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
             }")
   set(_new_4 "            if (gfxip == 9 && next && insts.size() > inst_index + 1 &&
                 !has_any_explicit_pc(inst_index + 1) &&
+                line->line.find(\"s_endpgm\") != 0 &&
                 insts.at(inst_index + 1).category == line->cat &&
                 inst.category == next->cat)
             {
-                Instruction temp = insts.at(inst_index);
-                insts.at(inst_index) = insts.at(inst_index + 1);
-                insts.at(inst_index + 1) = temp;
-                next = line;
+                inst.pc = next->addr;
+                insts.at(inst_index + 1).pc = line->addr;
+                line->parsed = true;
+                next->parsed = true;
+                prev_was_indirect_transfer = is_indirect_transfer_line(next, inst.category);
+                inst_index += 2;
+                num_failed_stitches = 0;
+                in_mismatch_scan = false;
+                first_trap_index.reset();
                 next_failed_pc.reset();
+                if (is_direct_call_line(next))
+                {
+                    if (successor_needs_target(inst_index))
+                    {
+                        try
+                        {
+                            next = pctranslator->jump(*next);
+                        }
+                        catch (...)
+                        {
+                            notify_stitch_required_failure(bValid(next->to_line) ? next->to_line : next->addr);
+                            throw;
+                        }
+                    }
+                    else
+                    {
+                        next = nullptr;
+                    }
+                }
+                else
+                {
+                    const pcinfo_t after_pc = next->next;
+                    try
+                    {
+                        next = pctranslator->getcode(after_pc);
+                    }
+                    catch (...)
+                    {
+                        next = nullptr;
+                        next_failed_pc = after_pc;
+                    }
+                }
+                continue;
             }")
   _apply_unique_replace(_src "${_old_4}" "${_new_4}" "stitchWave-swapped")
 
@@ -2634,7 +2779,7 @@ function(apply_rocprof_pctranslator_patch orig_path out_path)
   _apply_unique_replace(_src "${_old_pc_inc}" "${_new_pc_inc}" "pctranslator-stitch-include")
 
   set(_old_pc "    if (newline.cat == InstCategory::BRANCH) newline.to_line = getjump_loc(newline);")
-  set(_new_pc "    if (newline.cat == InstCategory::BRANCH)
+  set(_new_pc "    if (newline.cat == InstCategory::BRANCH || newline.line.find(\"s_call\") == 0)
     {
         try
         {

@@ -2956,6 +2956,115 @@ TEST(DetectLoopsTest, DenseSharedHeaderTransitiveClosureAvoidsCubicWalks) {
   }
 }
 
+// A partial wave starting at the inner closing branch (0x104), calling a
+// helper in another code object (0:2) on its fall-through path, and taking the
+// outer closing branch (0x10c -> 0x100) must preserve nesting (3 inner / 2
+// outer), matching the full header-prefixed control.
+TEST(DetectLoopsTest, PartialWaveInnerExitAcrossHelperCallPreservesNesting) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kInnerLatch = 0x104;
+  constexpr uint64_t kOuterLatch = 0x10c;
+  constexpr BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterLatch, kHeader};
+
+  for (bool has_header_prefix : {false, true}) {
+    SCOPED_TRACE(has_header_prefix ? "full-prefix" : "partial-mid-loop");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat,
+                   uint64_t co = kCodeObject) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, co};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    if (has_header_prefix) rec(kHeader, kSalu);
+    rec(kInnerLatch, kNext);
+    rec(0x108, kSalu);
+    rec(0x0, kSalu, kCodeObject + 1u);
+    rec(kOuterLatch, kJump);
+    rec(kHeader, kSalu);
+    rec(kInnerLatch, kJump);
+    rec(kHeader, kSalu);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/false);
+    const DetectedLoop* inner = nullptr;
+    const DetectedLoop* outer = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner = &loop;
+      if (loop.back_edge == kOuter) outer = &loop;
+    }
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(outer, nullptr);
+    EXPECT_EQ(inner->stats.iteration_count, 3u);
+    EXPECT_EQ(outer->stats.iteration_count, 2u);
+  }
+}
+
+// An interior unattributed non-CONTEXT record in the middle of a completed
+// wave must not prematurely promote a pending detour to wave_end_exit_passes;
+// clearing one detour SALU's PC must still preserve 4 inner / 2 outer passes.
+TEST(DetectLoopsTest, InteriorUnattributedRecordDoesNotFlushWaveEndExit) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kInnerLatch = 0x108;
+  constexpr uint64_t kOuterLatch = 0x110;
+  constexpr BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterLatch, kHeader};
+
+  for (bool clear_detour_pc : {false, true}) {
+    SCOPED_TRACE(clear_detour_pc ? "interior-gap" : "control");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat,
+                   uint64_t co = kCodeObject) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, co};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    rec(0x100, kNext);
+    rec(0x104, kNext);
+    rec(0x108, kJump);
+    rec(0x100, kJump);
+    rec(0x10c, kNext);
+    rec(0x110, kJump);
+    rec(0x100, kNext);
+    rec(0x104, kJump);
+    rec(0x118, kSalu);
+    if (clear_detour_pc)
+      rec(0x0, kSalu, 0u);
+    else
+      rec(0x11c, kSalu);
+    rec(0x120, kJump);
+    rec(0x108, kJump);
+    rec(0x100, kJump);
+    rec(0x10c, kJump);
+    rec(0x124, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    const DetectedLoop* inner = nullptr;
+    const DetectedLoop* outer = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner = &loop;
+      if (loop.back_edge == kOuter) outer = &loop;
+    }
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(outer, nullptr);
+    EXPECT_EQ(inner->stats.iteration_count, 4u);
+    EXPECT_EQ(outer->stats.iteration_count, 2u);
+  }
+}
+
 // Placing an outer exit guard past both closing branches (0x138 > 0x12c) and
 // reaching it on the final pass from a different conditional branch (0x124 ->
 // 0x138, or via cold trampoline 0x124 -> 0x130 -> 0x138) must retain the exit
