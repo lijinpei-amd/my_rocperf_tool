@@ -6,7 +6,8 @@
 extern "C" {
 #endif
 
-typedef void (*my_rocperf_tool_stitch_wave_begin_fn)(void* userdata);
+typedef void (*my_rocperf_tool_stitch_wave_begin_fn)(int is_complete,
+                                                     void* userdata);
 typedef void (*my_rocperf_tool_stitch_required_isa_failure_fn)(
     rocprofiler_thread_trace_decoder_pc_t pc, void* userdata);
 

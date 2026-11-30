@@ -3067,6 +3067,137 @@ TEST_F(
                 std::string::npos)
           << out;
     }
+
+    // (e) An explicit PC anchor for the s_nop at 0x8 right after a recorded
+    //     s_barrier_wait must constrain lookahead so s_barrier_wait keeps its
+    //     recorded 7-cycle / 6-stall token (4 instructions, not 5).
+    auto anchored_after_wait =
+        run_native("gfx1200_barwait_padded", 12, [](WaveDataInternal& w) {
+          w.exclude_barrier_wait = true;
+          w.bIsComplete = true;
+          w.begin_time = 0;
+          w.pc_infos = {{0, {0x00u, 1}}, {2, {0x08u, 1}}};
+          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+          w.instructions.emplace_back(5, WaveInstCategory::IMMED, 7, 6);
+          w.instructions.emplace_back(12, WaveInstCategory::IMMED, 2, 1);
+          w.instructions.emplace_back(14, WaveInstCategory::MSG, 3, 0);
+        });
+    EXPECT_EQ(anchored_after_wait.exit_code, 0) << anchored_after_wait.err;
+    EXPECT_NE(anchored_after_wait.err.find(
+                  "[summary] 1 trace(s), 1 waves, 4 instructions"),
+              std::string::npos)
+        << anchored_after_wait.err;
+    EXPECT_NE(anchored_after_wait.out.find(
+                  "\"addr\":\"0x4\",\"inst\":\"s_barrier_wait "
+                  "0xffff\",\"n\":1,\"exec_waves\":1,\"dur\":7,\"stall\":6"),
+              std::string::npos)
+        << anchored_after_wait.out;
+
+    // (f) Overlapping LDS (5..9) and stalled scalar (6..12, stall=5) around an
+    //     omitted gfx12 s_barrier_wait must synthesize a 0-duration wait rather
+    //     than a negative duration that fails --verify_trace_duration=error.
+    auto overlapping_wait =
+        run_native("gfx1200_store_wait", 12, [](WaveDataInternal& w) {
+          w.exclude_barrier_wait = true;
+          w.bIsComplete = true;
+          w.begin_time = 0;
+          w.pc_infos = {{0, {0x00u, 1}}};
+          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+          w.instructions.emplace_back(5, WaveInstCategory::LDS, 4, 0);
+          w.instructions.emplace_back(6, WaveInstCategory::SALU, 6, 5);
+          w.instructions.emplace_back(12, WaveInstCategory::MSG, 3, 0);
+        });
+    EXPECT_EQ(overlapping_wait.exit_code, 0) << overlapping_wait.err;
+    EXPECT_NE(overlapping_wait.out.find(
+                  "\"addr\":\"0xc\",\"inst\":\"s_barrier_wait "
+                  "0xffff\",\"n\":1,\"exec_waves\":1,\"dur\":0,\"stall\":0"),
+              std::string::npos)
+        << overlapping_wait.out;
+    EXPECT_NE(
+        overlapping_wait.out.find("\"addr\":\"0x10\",\"inst\":\"s_mov_b32 "
+                                  "s0, 0\",\"n\":1,\"exec_waves\":1,"
+                                  "\"dur\":6,\"stall\":5"),
+        std::string::npos)
+        << overlapping_wait.out;
+
+    // (g) Consecutive omitted s_barrier_wait 0 (0x4) and s_barrier_wait 1 (0x8)
+    //     preceding s_nop (0xc, dur=13, stall=12) must omit both waits and keep
+    //     all 6 instructions with 12 stall cycles on 0xc.
+    auto chain_wait =
+        run_native("gfx1200_barwait_chain", 12, [](WaveDataInternal& w) {
+          w.exclude_barrier_wait = true;
+          w.bIsComplete = true;
+          w.begin_time = 0;
+          w.pc_infos = {{0, {0x00u, 1}}};
+          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+          w.instructions.emplace_back(5, WaveInstCategory::IMMED, 13, 12);
+          w.instructions.emplace_back(20, WaveInstCategory::VALU, 1, 0);
+          w.instructions.emplace_back(21, WaveInstCategory::MSG, 3, 0);
+        });
+    EXPECT_EQ(chain_wait.exit_code, 0) << chain_wait.err;
+    EXPECT_NE(
+        chain_wait.err.find("[summary] 1 trace(s), 1 waves, 6 instructions"),
+        std::string::npos)
+        << chain_wait.err;
+    EXPECT_NE(
+        chain_wait.out.find("\"addr\":\"0x4\",\"inst\":\"s_barrier_wait 0\""),
+        std::string::npos)
+        << chain_wait.out;
+    EXPECT_NE(
+        chain_wait.out.find("\"addr\":\"0x8\",\"inst\":\"s_barrier_wait 1\""),
+        std::string::npos)
+        << chain_wait.out;
+    EXPECT_NE(chain_wait.out.find("\"addr\":\"0xc\",\"inst\":\"s_nop "
+                                  "0\",\"n\":1,\"exec_waves\":1,\"dur\":12,"
+                                  "\"stall\":12"),
+              std::string::npos)
+        << chain_wait.out;
+
+    // (h) A long scalar suffix (24 s_nop instructions before s_endpgm) must
+    //     not accept omitted-wait alignment via an arbitrary search-depth cap:
+    //     both recorded (with or without a distant explicit anchor) and omitted
+    //     waits must stitch all 27 instructions cleanly.
+    for (int mode : {0, 1, 2}) {
+      SCOPED_TRACE(mode);
+      const bool sent = (mode != 0);
+      const bool distant_anchor = (mode == 2);
+      auto long_wait =
+          run_native("gfx1200_barwait_long", 12, [&](WaveDataInternal& w) {
+            w.exclude_barrier_wait = true;
+            w.bIsComplete = true;
+            w.begin_time = 0;
+            w.pc_infos = {{0, {0x00u, 1}}};
+            if (distant_anchor) w.pc_infos.push_back({20, {0x50u, 1}});
+            w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+            if (sent)
+              w.instructions.emplace_back(5, WaveInstCategory::IMMED, 7, 6);
+            int64_t t = 13;
+            for (int k = 0; k < 24; ++k, t += 2)
+              w.instructions.emplace_back(t, WaveInstCategory::IMMED, 1, 0);
+            w.instructions.emplace_back(t, WaveInstCategory::MSG, 3, 0);
+          });
+      EXPECT_EQ(long_wait.exit_code, 0) << long_wait.err;
+      EXPECT_EQ(long_wait.err.find("Stitch Incomplete"), std::string::npos)
+          << long_wait.err;
+      EXPECT_NE(
+          long_wait.err.find("[summary] 1 trace(s), 1 waves, 27 instructions"),
+          std::string::npos)
+          << long_wait.err;
+      if (sent) {
+        EXPECT_NE(
+            long_wait.out.find(
+                "\"addr\":\"0x4\",\"inst\":\"s_barrier_wait "
+                "0xffff\",\"n\":1,\"exec_waves\":1,\"dur\":7,\"stall\":6"),
+            std::string::npos)
+            << long_wait.out;
+      } else {
+        EXPECT_NE(
+            long_wait.out.find("\"addr\":\"0x4\",\"inst\":\"s_barrier_wait "
+                               "0xffff\",\"n\":1,\"exec_waves\":1"),
+            std::string::npos)
+            << long_wait.out;
+      }
+    }
   }
 
   // 9. Gfx9 record swap must not swap across an explicitly anchored next record

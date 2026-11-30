@@ -24,6 +24,10 @@ WaveAnalysis::WaveAnalysis(WaveAnalysisOptions options, InstClassifier classify)
 }
 
 void WaveAnalysis::add_wave(const wave_t& decoded) {
+  add_wave(decoded, /*wave_complete=*/true);
+}
+
+void WaveAnalysis::add_wave(const wave_t& decoded, bool wave_complete) {
   if (options.simd >= 0 && decoded.simd != options.simd) {
     result.counts.waves_filtered++;
     return;
@@ -51,7 +55,7 @@ void WaveAnalysis::add_wave(const wave_t& decoded) {
   }
 
   WaveLoopInfo loop_info{};
-  if (options.detect_loops) loop_info = detect_loops(wave);
+  if (options.detect_loops) loop_info = detect_loops(wave, wave_complete);
   loop_info.wave_index = wave_index;
   for (const auto& overlap : result.profile.add_wave(
            wave, loop_info, [this](const pc_t& pc) { return kind_at(pc); }))

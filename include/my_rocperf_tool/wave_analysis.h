@@ -114,6 +114,8 @@ class WaveAnalysis {
   WaveAnalysis(WaveAnalysisOptions options, InstClassifier classify);
 
   void add_wave(const rocprofiler_thread_trace_decoder_wave_t& wave);
+  void add_wave(const rocprofiler_thread_trace_decoder_wave_t& wave,
+                bool wave_complete);
 
   // The analysis of every wave added. Consumes this analysis.
   WaveAnalysisResult finish() &&;

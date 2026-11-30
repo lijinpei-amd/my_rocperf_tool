@@ -108,6 +108,9 @@ struct trace_decoder_context {
     std::string error;
   };
   std::vector<FailedIsaLookup> wave_failed_isa_lookups;
+  // Native wave completion flag from Stitcher::stitch (defaults to true for
+  // callbacks that do not go through Stitcher).
+  bool current_wave_complete = true;
   // Distinct non-NONE decoder INFO notifications in first-seen order.
   std::vector<rocprofiler_thread_trace_decoder_info_t> decoder_infos;
 
@@ -162,6 +165,11 @@ void record_wave_isa_failure(trace_decoder_context& ctx,
   ctx.wave_failed_isa_lookups.push_back({pc, llvm::toString(std::move(err))});
 }
 
+void on_stitch_wave_begin(int is_complete, void* userdata) {
+  auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
+  ctx.current_wave_complete = (is_complete != 0);
+}
+
 void on_stitch_required_isa_failure(rocprofiler_thread_trace_decoder_pc_t pc,
                                     void* userdata) {
   auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
@@ -206,7 +214,7 @@ void on_stitch_required_isa_failure(rocprofiler_thread_trace_decoder_pc_t pc,
 struct ScopedStitchProvenanceObserver {
   explicit ScopedStitchProvenanceObserver(trace_decoder_context& ctx)
       : prev_(my_rocperf_tool_set_stitch_provenance_observer(
-            {nullptr, &on_stitch_required_isa_failure, &ctx})) {}
+            {&on_stitch_wave_begin, &on_stitch_required_isa_failure, &ctx})) {}
   ~ScopedStitchProvenanceObserver() {
     my_rocperf_tool_set_stitch_provenance_observer(prev_);
   }
@@ -284,6 +292,8 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
       // RECORD_INFO warnings. Validate every attributed wave record's code
       // object ID and section membership before report selection so errors
       // are consistent across all --report modes (including none/loop_summary).
+      const bool wave_complete = ctx.current_wave_complete;
+      ctx.current_wave_complete = true;
       ctx.wave_failed_isa_lookups.clear();
       if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
           ctx.code_object_decode_error || !trace_events || trace_size == 0) {
@@ -328,7 +338,7 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
           ctx.code_object_decode_error)
         break;
       for (size_t wave_n = 0; wave_n < trace_size; wave_n++)
-        ctx.analysis.add_wave(waves[wave_n]);
+        ctx.analysis.add_wave(waves[wave_n], wave_complete);
       break;
     }
     case ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO: {

@@ -47,6 +47,7 @@ function(apply_rocprof_stitch_provenance orig_path out_path)
   set(_old_1 "#define MAX_FAILED_STTICHES 1000")
   set(_new_1 "#define MAX_FAILED_STTICHES 1000
 
+#include <unordered_set>
 #include \"stitch_provenance.h\"
 
 extern \"C\"
@@ -66,11 +67,11 @@ my_rocperf_tool_set_stitch_provenance_observer(
 
 namespace
 {
-inline void notify_stitch_wave_begin()
+inline void notify_stitch_wave_begin(int is_complete)
 {
     if (g_my_rocperf_tool_stitch_observer.on_wave_begin)
         g_my_rocperf_tool_stitch_observer.on_wave_begin(
-            g_my_rocperf_tool_stitch_observer.userdata);
+            is_complete, g_my_rocperf_tool_stitch_observer.userdata);
 }
 
 inline void notify_stitch_required_failure(pcinfo_t pc)
@@ -189,6 +190,18 @@ inline bool is_skipped_category(InstCategory cat)
     bool in_mismatch_scan = false;
 
     barrier_list_t barrier_gap{};
+
+    auto explicit_pc_at = [&](int idx) -> std::optional<pcinfo_t>
+    {
+        if (bValid(insts.at(idx).pc)) return insts.at(idx).pc;
+        for (size_t k = pc_info_index; k < wave.pc_infos.size(); ++k)
+        {
+            if (wave.pc_infos.at(k).first > idx) break;
+            if (wave.pc_infos.at(k).first == idx && bValid(wave.pc_infos.at(k).second))
+                return wave.pc_infos.at(k).second;
+        }
+        return std::nullopt;
+    };
 
     auto has_any_explicit_pc = [&](int idx) -> bool
     {
@@ -534,64 +547,174 @@ inline bool is_skipped_category(InstCategory cat)
             bool addEntry = true;
             if (inst.category == WaveInstCategory::IMMED)
             {
-                auto type = 0;
-                auto lookahead = next;
-                size_t idx = inst_index;
-                // Apply ahead and if we dont match, then we should not exclude this
-                while (idx < wave.instructions.size() && addEntry && lookahead)
+                auto next_code = [&](const assemblyLinePtr& cur, bool taken_branch) -> assemblyLinePtr
                 {
-                    if (idx > inst_index && has_any_explicit_pc(static_cast<int>(idx))) break;
-                    auto line2cat = lookahead->cat;
-                    auto inst2cat = wave.instructions.at(idx).category;
-
-                    if (inst2cat == WaveInstCategory::TRAP)
-                    {
-                        idx++;
-                        continue;
-                    }
-
-                    if (is_skipped_category(line2cat))
-                    {
-                        try
-                        {
-                            lookahead = pctranslator->getcode(lookahead->next);
-                        }
-                        catch (...)
-                        {
-                            lookahead = nullptr;
-                        }
-                        continue;
-                    }
-
-                    addEntry = is_elaborate_match(inst2cat, line2cat);
-                    if (!addEntry) break;
-                    idx++;
-                    if (lookahead->line.find(\"s_endpgm\") == 0)
-                    {
-                        lookahead = nullptr;
-                        break;
-                    }
-                    if (inst2cat != WaveInstCategory::IMMED && line2cat != InstCategory::VALU)
-                    {
-                        if (type != 0 && type != (int) line2cat) break;
-                        type = (int) line2cat;
-                    }
                     try
                     {
-                        if (line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP)
-                            lookahead = pctranslator->jump(*lookahead);
-                        else
-                            lookahead = pctranslator->getcode(lookahead->next);
+                        if (taken_branch) return pctranslator->jump(*cur);
+                        auto nxt = pctranslator->getcode(cur->next);
+                        if (nxt && nxt->addr.code_object_id == cur->addr.code_object_id &&
+                            nxt->addr.address == cur->addr.address)
+                            return nullptr;
+                        return nxt;
                     }
                     catch (...)
                     {
-                        lookahead = nullptr;
+                        return nullptr;
+                    }
+                };
+                auto is_opt_wait = [](const assemblyLinePtr& cur) -> bool
+                {
+                    return cur && cur->cat == InstCategory::IMMED && cur->line.find(\"s_barrier_wait\") == 0;
+                };
+                auto lookahead_inst_matches = [&](int inst2cat, InstCategory line2cat) -> bool
+                {
+                    if (is_elaborate_match(inst2cat, line2cat)) return true;
+                    return gfxip == 12 && line2cat == InstCategory::V_MOV_B64 &&
+                           inst2cat == WaveInstCategory::VALU;
+                };
+                auto anchor_matches = [&](pcinfo_t anchor, pcinfo_t la_addr) -> bool
+                {
+                    if (anchor.code_object_id == la_addr.code_object_id &&
+                        anchor.address == la_addr.address)
+                        return true;
+                    try
+                    {
+                        auto a = pctranslator->getcode(anchor);
+                        while (a && is_skipped_category(a->cat)) a = next_code(a, false);
+                        return a && a->addr.code_object_id == la_addr.code_object_id &&
+                               a->addr.address == la_addr.address;
+                    }
+                    catch (...)
+                    {
+                        return false;
+                    }
+                };
+                struct LookState
+                {
+                    size_t idx;
+                    pcinfo_t pc;
+                    int type;
+                    bool operator==(const LookState& o) const
+                    {
+                        return idx == o.idx && type == o.type &&
+                               pc.code_object_id == o.pc.code_object_id &&
+                               pc.address == o.pc.address;
+                    }
+                };
+                struct LookStateHash
+                {
+                    size_t operator()(const LookState& s) const noexcept
+                    {
+                        size_t h = std::hash<size_t>{}(s.idx);
+                        h ^= std::hash<uint64_t>{}(s.pc.code_object_id) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                        h ^= std::hash<uint64_t>{}(s.pc.address) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                        h ^= std::hash<int>{}(s.type) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                        return h;
+                    }
+                };
+                struct LookItem
+                {
+                    size_t idx;
+                    assemblyLinePtr la;
+                    int type;
+                };
+                std::vector<LookItem> worklist;
+                std::unordered_set<LookState, LookStateHash> visited;
+                bool used_branch = false;
+                worklist.push_back({static_cast<size_t>(inst_index), next, 0});
+                bool matched = false;
+                while (!worklist.empty() && !matched)
+                {
+                    LookItem cur = std::move(worklist.back());
+                    worklist.pop_back();
+                    size_t idx = cur.idx;
+                    assemblyLinePtr la = std::move(cur.la);
+                    int type = cur.type;
+
+                    for (;;)
+                    {
+                        while (idx < wave.instructions.size() &&
+                               wave.instructions.at(idx).category == WaveInstCategory::TRAP)
+                            idx++;
+                        if (idx >= wave.instructions.size() ||
+                            wave.instructions.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
+                        {
+                            matched = true;
+                            break;
+                        }
+                        while (la && is_skipped_category(la->cat)) la = next_code(la, false);
+                        if (!la) break;
+                        if (used_branch && !visited.insert({idx, la->addr, type}).second) break;
+
+                        if (idx > static_cast<size_t>(inst_index))
+                        {
+                            if (auto anchor = explicit_pc_at(static_cast<int>(idx)))
+                            {
+                                if (anchor_matches(*anchor, la->addr))
+                                {
+                                    matched = true;
+                                    break;
+                                }
+                                if (is_opt_wait(la))
+                                {
+                                    la = next_code(la, false);
+                                    continue;
+                                }
+                                break;
+                            }
+                            if (has_any_explicit_pc(static_cast<int>(idx)))
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+
+                        auto inst2cat = wave.instructions.at(idx).category;
+                        if (is_opt_wait(la))
+                        {
+                            auto after_wait = next_code(la, false);
+                            if (inst2cat == WaveInstCategory::IMMED)
+                            {
+                                if (!used_branch)
+                                {
+                                    used_branch = true;
+                                    visited.insert({idx, la->addr, type});
+                                }
+                                worklist.push_back({idx + 1, after_wait, type});
+                            }
+                            la = std::move(after_wait);
+                            continue;
+                        }
+
+                        auto line2cat = la->cat;
+                        if (!lookahead_inst_matches(inst2cat, line2cat)) break;
+                        idx++;
+                        if (la->line.find(\"s_endpgm\") == 0)
+                        {
+                            while (idx < wave.instructions.size() &&
+                                   wave.instructions.at(idx).category == WaveInstCategory::TRAP)
+                                idx++;
+                            if (idx >= wave.instructions.size() ||
+                                wave.instructions.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
+                                matched = true;
+                            break;
+                        }
+                        if (inst2cat != WaveInstCategory::IMMED &&
+                            line2cat != InstCategory::VALU &&
+                            line2cat != InstCategory::V_MOV_B64)
+                        {
+                            if (type != 0 && type != (int) line2cat)
+                            {
+                                matched = true;
+                                break;
+                            }
+                            type = (int) line2cat;
+                        }
+                        la = next_code(la, line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP);
                     }
                 }
-                if (addEntry && !lookahead && idx < wave.instructions.size() &&
-                    !has_any_explicit_pc(static_cast<int>(idx)) &&
-                    wave.instructions.at(idx).category != WaveInstCategory::WAVE_NOT_FINISHED)
-                    addEntry = false;
+                addEntry = matched;
             }
 
             if (addEntry)
@@ -813,8 +936,9 @@ inline bool is_skipped_category(InstCategory cat)
         auto prev_end = index ? wave.instructions.at(index - 1).time + wave.instructions.at(index - 1).duration : wave.begin_time;
         auto& current = wave.instructions.at(index);
 
-        int64_t gap_start = prev_end;
-        if (current.time == gap_start && current.duration > 1)
+        int64_t gap_start = std::min(prev_end, current.time);
+        if (prev_end == current.time && current.duration > 1 &&
+            current.duration > static_cast<int32_t>(current.stall))
         {
             current.time++;
             current.duration--;
@@ -828,7 +952,8 @@ inline bool is_skipped_category(InstCategory cat)
             timeline_index++;
         }
 
-        if (wave.timeline.size() && !wstates.empty() && wstates.back().duration >= current_time - gap_start && current_time >= current.time)
+        if (total_dur > 0 && wave.timeline.size() && !wstates.empty() &&
+            wstates.back().duration >= current_time - gap_start && current_time >= current.time)
         {
             wstates.back().duration -= current_time - gap_start;
             int type = wstates.back().type;
@@ -859,9 +984,10 @@ inline bool is_skipped_category(InstCategory cat)
     }")
   _apply_unique_replace(_src "${_old_5c}" "${_new_5c}" "insert-gfx12-barrier-wait-index0")
 
-  # Hunk 6: Notify observer when Stitcher::stitch begins a wave.
+  # Hunk 6: Notify observer when Stitcher::stitch begins a wave, passing its
+  # native completion status (wave.bIsComplete).
   set(_old_6 "    auto stitch_rate = stitchWave(wave);")
-  set(_new_6 "    notify_stitch_wave_begin();
+  set(_new_6 "    notify_stitch_wave_begin(wave.bIsComplete ? 1 : 0);
     auto stitch_rate = stitchWave(wave);")
   _apply_unique_replace(_src "${_old_6}" "${_new_6}" "stitch-wave-begin")
 

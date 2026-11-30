@@ -98,6 +98,8 @@ inline bool is_null_pc(const rocprofiler_thread_trace_decoder_inst_t& inst) {
 /// deterministically to back-edge source-address order (treating the higher-
 /// address out-of-line back-edge as inner).
 WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave);
+WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
+                          bool wave_complete);
 
 }  // namespace my_rocperf_tool
 

@@ -16,6 +16,11 @@
 namespace my_rocperf_tool {
 
 WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
+  return detect_loops(wave, /*wave_complete=*/true);
+}
+
+WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
+                          bool wave_complete) {
   WaveLoopInfo result;
   result.cu = wave.cu;
   result.simd = wave.simd;
@@ -306,9 +311,11 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
       const auto& inst = wave.instructions_array[i];
       if (is_null_pc(inst)) {
         if (inst.category != ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT) {
-          // A WAVE_NOT_FINISHED sentinel (>= INST_LAST) marks an incomplete
-          // wave cutoff; never promote its pending detours to confirmed exits.
-          if (inst.category < ROCPROFILER_THREAD_TRACE_DECODER_INST_LAST) {
+          // A WAVE_NOT_FINISHED sentinel (>= INST_LAST) or an incomplete wave
+          // marks a cutoff; never promote its pending detours to confirmed
+          // exits.
+          if (wave_complete &&
+              inst.category < ROCPROFILER_THREAD_TRACE_DECODER_INST_LAST) {
             for (auto& [header, pe] : pending_exits)
               flush_pending_exit(header, pe, wave_end_exit_passes);
           }
@@ -349,13 +356,10 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
           for (const HeaderKey& header : t_it->second) {
             auto p_it = pending_exits.find(header);
             if (p_it == pending_exits.end()) continue;
-            const bool forward_in_range_rejoin =
-                p_it->second.seen_exit.empty() &&
-                in_header_range(header, inst_key) &&
-                p_it->second.last_pc.first == header.first &&
-                inst_key.second > p_it->second.last_pc.second;
+            const bool in_range_rejoin = p_it->second.seen_exit.empty() &&
+                                         in_header_range(header, inst_key);
             if (taken_reachable(header, p_it->second.last_pc, inst_key) ||
-                forward_in_range_rejoin) {
+                in_range_rejoin) {
               auto& ps = pass_states[header];
               ps.pcs = std::move(p_it->second.pcs);
               ps.step = p_it->second.step;
@@ -431,8 +435,10 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
       }
     }
 
-    for (auto& [header, pe] : pending_exits)
-      flush_pending_exit(header, pe, wave_end_exit_passes);
+    if (wave_complete) {
+      for (auto& [header, pe] : pending_exits)
+        flush_pending_exit(header, pe, wave_end_exit_passes);
+    }
 
     // For unordered pairs sharing a header where direct closing-branch exit
     // order (prev_edge -> edge.source_addr, closed transitively) observed
