@@ -54,6 +54,16 @@ add_test_code_object(gfx942_truncated_literal gfx942
     --change-section-address .text=0x1000
     --change-section-address .text.trunc_lit=0x2000
     --rename-section .text.trunc_lit=.text)
+add_test_code_object(gfx942_nobits_partial_text gfx942
+    --change-section-address .text=0x1000
+    --change-section-address .text.nobits=0x2000
+    --rename-section .text.nobits=.text)
+add_test_code_object(gfx942_empty_and_valid gfx942
+    --change-section-address .text=0x1000
+    --change-section-address .text.empty_before=0x1000
+    --change-section-address .text.empty_after=0x1000
+    --rename-section .text.empty_before=.text
+    --rename-section .text.empty_after=.text)
 add_custom_target(test_code_objects DEPENDS ${test_code_objects})
 
 # Unit tests against the core library's module interfaces. Built by default so

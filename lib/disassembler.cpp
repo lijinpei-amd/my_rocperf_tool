@@ -284,22 +284,31 @@ llvm::Expected<ObjectFileInfo> ObjectFileInfo::load(
     auto name = section.getName();
     if (!name) return fail(llvm::toString(name.takeError()));
     if (*name != ".text") continue;
-    auto contents = section.getContents();
-    if (!contents) return fail(llvm::toString(contents.takeError()));
     const size_t sec_idx = text_section_index++;
     const uint64_t start_addr = section.getAddress();
-    const uint64_t byte_size = contents->size();
-    if (byte_size % 4 != 0) {
+    const uint64_t declared_size = section.getSize();
+    if (declared_size % 4 != 0) {
       return fail("section .text[" + llvm::Twine(sec_idx) + "] at vaddr 0x" +
                   llvm::utohexstr(start_addr) + " has size " +
-                  llvm::Twine(byte_size) +
+                  llvm::Twine(declared_size) +
                   " bytes, which is not a multiple of 4");
     }
-    // Empty .text sections are valid and kept out of address lookup so they
-    // cannot shadow a non-empty section sharing the same vaddr.
-    if (byte_size == 0) continue;
+    auto contents = section.getContents();
+    if (!contents) return fail(llvm::toString(contents.takeError()));
+    const uint64_t content_size = contents->size();
+    if (content_size % 4 != 0) {
+      return fail("section .text[" + llvm::Twine(sec_idx) + "] at vaddr 0x" +
+                  llvm::utohexstr(start_addr) + " has content size " +
+                  llvm::Twine(content_size) +
+                  " bytes, which is not a multiple of 4");
+    }
+    // Sections with no file-backed bytes (genuine 0-byte .text or dword-aligned
+    // SHT_NOBITS .text) are kept out of address lookup so they cannot shadow a
+    // non-empty section sharing the same vaddr; non-empty sections are bounded
+    // by the actual contents view.
+    if (content_size == 0) continue;
     sections.push_back(
-        {sec_idx, start_addr, byte_size, contents->bytes_begin()});
+        {sec_idx, start_addr, content_size, contents->bytes_begin()});
   }
   llvm::sort(sections, [](const Section& a, const Section& b) {
     return a.start_addr < b.start_addr;

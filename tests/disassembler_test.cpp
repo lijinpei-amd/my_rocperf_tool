@@ -530,6 +530,55 @@ TEST(DisassemblerTest, EmptyTextSectionLoadsAndStaysOutOfAddressLookup) {
   ASSERT_FALSE(static_cast<bool>(query));
   EXPECT_NE(llvm::toString(query.takeError()).find("outside every .text"),
             std::string::npos);
+
+  // Genuine 0-byte .text sections sharing vaddr 0x1000 with a valid .text
+  // section must not shadow lookups at 0x1000.
+  auto shared_err =
+      disas.add_code_object(2, code_object_path("gfx942_empty_and_valid"));
+  ASSERT_FALSE(static_cast<bool>(shared_err))
+      << llvm::toString(std::move(shared_err));
+  auto shared_decode = disas.decode_all();
+  ASSERT_FALSE(static_cast<bool>(shared_decode))
+      << llvm::toString(std::move(shared_decode));
+  const auto* shared_obj = disas.find_code_object(2);
+  ASSERT_NE(shared_obj, nullptr);
+  EXPECT_EQ(must(shared_obj->text_at(0x1000)), "s_endpgm");
+  EXPECT_EQ(must(shared_obj->size_at(0x1000)), 4u);
+  EXPECT_EQ(must(shared_obj->inst_vaddrs(0x1000, 0x1000)),
+            (std::vector<uint64_t>{0x1000}));
+}
+
+TEST_F(CodeObjectLoadTest,
+       FiveByteNobitsTextSectionFailsAtLoadAndLeavesIdReusable) {
+  const std::string nobits = code_object_path("gfx942_nobits_partial_text");
+  Disassembler disas;
+
+  // Declared size is 5 bytes even though SHT_NOBITS has empty file contents.
+  auto err = disas.add_code_object(1, nobits);
+  ASSERT_TRUE(static_cast<bool>(err));
+  EXPECT_EQ(llvm::toString(std::move(err)),
+            nobits +
+                ": section .text[1] at vaddr 0x2000 has size 5 bytes, which is "
+                "not a multiple of 4");
+  EXPECT_EQ(disas.find_code_object(1), nullptr);
+
+  // Rejected ID can immediately load a valid code object.
+  auto ok = disas.add_code_object(1, code_object_path("gfx942"));
+  ASSERT_FALSE(static_cast<bool>(ok)) << llvm::toString(std::move(ok));
+  const auto* obj = disas.find_code_object(1);
+  ASSERT_NE(obj, nullptr);
+  EXPECT_EQ(must(obj->text_at(0x18)), "s_endpgm");
+
+  // Live memory load also rejects the 5-byte SHT_NOBITS section with its URI.
+  const auto nobits_bytes = code_object_bytes("gfx942_nobits_partial_text");
+  auto live_rec = memory_load_record(9, nobits_bytes);
+  auto live_err = disas.add_code_object(live_rec);
+  ASSERT_TRUE(static_cast<bool>(live_err));
+  EXPECT_EQ(llvm::toString(std::move(live_err)),
+            std::string(live_rec.uri) +
+                ": section .text[1] at vaddr 0x2000 has size 5 bytes, which is "
+                "not a multiple of 4");
+  EXPECT_EQ(disas.find_code_object(9), nullptr);
 }
 
 TEST(DisassemblerTest, AlignedTruncatedInstructionFailsLazilyAndRepeatably) {
