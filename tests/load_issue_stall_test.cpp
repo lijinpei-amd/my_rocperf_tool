@@ -2602,6 +2602,44 @@ TEST_F(
           << same_pc.out;
       EXPECT_EQ(same_pc.out.find("s_endpgm"), std::string::npos) << same_pc.out;
 
+      // Unanchored IMMED after s_barrier with a timing gap (16 != 4 + 4) must
+      // not pair with s_barrier and must instead attribute to s_endpgm at
+      // 0x200c, while an adjacent unanchored IMMED (time 8) coalesces into one
+      // 8-cycle s_barrier.
+      for (int second_time : {8, 16}) {
+        SCOPED_TRACE(second_time);
+        auto timing = run_native(
+            "gfx942_two_texts", 9, [prelude, second_time](WaveDataInternal& w) {
+              w.pc_infos = {{0, {prelude ? 0x2000u : 0x2008u, 1}}};
+              if (prelude)
+                w.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
+              w.instructions.emplace_back(4, WaveInstCategory::MSG, 4, 0);
+              w.instructions.emplace_back(second_time, WaveInstCategory::IMMED,
+                                          4, 0);
+            });
+        EXPECT_EQ(timing.exit_code, 0) << timing.err;
+        if (second_time == 8) {
+          EXPECT_NE(timing.out.find(
+                        "\"addr\":\"0x2008\",\"inst\":\"s_barrier\",\"n\":1,"
+                        "\"exec_waves\":1,\"dur\":8"),
+                    std::string::npos)
+              << timing.out;
+          EXPECT_EQ(timing.out.find("s_endpgm"), std::string::npos)
+              << timing.out;
+        } else {
+          EXPECT_NE(timing.out.find(
+                        "\"addr\":\"0x2008\",\"inst\":\"s_barrier\",\"n\":1,"
+                        "\"exec_waves\":1,\"dur\":4"),
+                    std::string::npos)
+              << timing.out;
+          EXPECT_NE(timing.out.find(
+                        "\"addr\":\"0x200c\",\"inst\":\"s_endpgm\",\"n\":1,"
+                        "\"exec_waves\":1,\"dur\":4"),
+                    std::string::npos)
+              << timing.out;
+        }
+      }
+
       // OOB explicit PC on following IMMED after s_barrier must fail with exit
       // 1 on both explicit and sequential entry paths.
       auto bad_second =

@@ -196,14 +196,16 @@ inline bool is_skipped_category(InstCategory cat)
 
     barrier_list_t barrier_gap{};
 
-    auto pair_gfx9_barrier_second_token = [&](int first_cat, int next_idx, pcinfo_t barrier_pc) -> bool
+    auto pair_gfx9_barrier_second_token = [&](const Instruction& first, int next_idx, pcinfo_t barrier_pc) -> bool
     {
-        if (first_cat != WaveInstCategory::MSG) return false;
+        if (first.category != WaveInstCategory::MSG) return false;
         if (next_idx >= static_cast<int>(insts.size())) return false;
-        if (insts.at(next_idx).category != WaveInstCategory::IMMED) return false;
-        if (bValid(insts.at(next_idx).pc) &&
-            (insts.at(next_idx).pc.code_object_id != barrier_pc.code_object_id ||
-             insts.at(next_idx).pc.address != barrier_pc.address))
+        const Instruction& second = insts.at(next_idx);
+        if (second.category != WaveInstCategory::IMMED) return false;
+        if (second.time != first.time + static_cast<int64_t>(first.duration)) return false;
+        if (bValid(second.pc) &&
+            (second.pc.code_object_id != barrier_pc.code_object_id ||
+             second.pc.address != barrier_pc.address))
             return false;
         for (size_t k = pc_info_index; k < wave.pc_infos.size(); ++k)
         {
@@ -284,7 +286,7 @@ inline bool is_skipped_category(InstCategory cat)
 
                         // Edge case: First instruction is s_barrier
                         if (gfxip == 9 && line->cat == InstCategory::GFX9_BARRIER &&
-                            pair_gfx9_barrier_second_token(inst.category, inst_index, inst.pc))
+                            pair_gfx9_barrier_second_token(inst, inst_index, inst.pc))
                         {
                             inst_index++;
                         }
@@ -396,7 +398,7 @@ inline bool is_skipped_category(InstCategory cat)
             // GFX9 Barriers can emit 2 tokens: MSG for entry and IMMED for exit.
             if (inst.category == WaveInstCategory::MSG)
             {
-                if (pair_gfx9_barrier_second_token(inst.category, inst_index + 1, line->addr))
+                if (pair_gfx9_barrier_second_token(inst, inst_index + 1, line->addr))
                     inst_index++;
             }
             else
