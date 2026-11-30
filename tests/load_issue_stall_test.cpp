@@ -4,6 +4,7 @@
 #include "synthetic_wave.h"
 
 #include "stitch/stitch.hpp"
+#include "stitch_provenance.h"
 #include "trace_parser.hpp"
 
 #include "gtest/gtest.h"
@@ -3269,6 +3270,10 @@ TEST_F(
                     "[summary] 1 trace(s), 1 waves, 6002 instructions"),
                 std::string::npos)
           << loop_wait.err;
+      // Wave-scoped memoization bounds total lookahead steps linearly (~O(N))
+      // rather than rescanning the tail quadratically (~O(N^2) = ~6M steps).
+      EXPECT_LE(my_rocperf_tool_last_stitch_wait_lookahead_steps(),
+                static_cast<uint64_t>(8 * kIters + 64));
     }
 
     // (k) A recorded s_barrier_wait followed by FLAT, FLAT, VMEM, s_endpgm
@@ -3396,45 +3401,65 @@ TEST_F(
         }
       };
       constexpr int kWaits = 512;
-      for (char mode : {'w', 'a', 'o'}) {
-        SCOPED_TRACE(mode);
-        auto svc = std::make_shared<ChainSvc>();
-        svc->code.push_back("s_nop 0");
-        for (int k = 0; k < kWaits; ++k) {
-          svc->code.push_back("s_barrier_wait 0");
-          if (mode != 'w') svc->code.push_back("s_nop 1");
-        }
-        svc->code.push_back("v_nop");
-        svc->code.push_back("s_endpgm");
-        bool saw_incomplete = false;
-        auto noop_cb = [](rocprofiler_thread_trace_decoder_record_type_t type,
-                          void* data, uint64_t, void* ud) {
-          if (type == ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO && data) {
-            auto info =
-                *reinterpret_cast<rocprofiler_thread_trace_decoder_info_t*>(
-                    data);
-            if (info == ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE)
-              *reinterpret_cast<bool*>(ud) = true;
+      for (int anchor_mode : {0, 1, 2}) {
+        // 0: unanchored, 1: anchored at final v_nop, 2: anchored mid-chain
+        for (char mode : {'w', 'a', 'o'}) {
+          SCOPED_TRACE(std::string("anchor=") + std::to_string(anchor_mode) +
+                       "-" + mode);
+          auto svc = std::make_shared<ChainSvc>();
+          svc->code.push_back("s_nop 0");
+          for (int k = 0; k < kWaits; ++k) {
+            svc->code.push_back("s_barrier_wait 0");
+            if (mode != 'w') svc->code.push_back("s_nop 1");
           }
-          return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
-        };
-        Stitcher stitcher(svc, noop_cb, &saw_incomplete);
-        stitcher.setgfxip(12);
-        WaveDataInternal w(0, 0, 0, 0, {0, 1}, true);
-        w.bIsComplete = true;
-        for (size_t i = 0; i < svc->code.size(); ++i) {
-          if (mode == 'o' && svc->code[i] == "s_barrier_wait 0") continue;
-          const auto cat =
-              (i == svc->code.size() - 1)
-                  ? WaveInstCategory::MSG
-                  : (i == svc->code.size() - 2 ? WaveInstCategory::VALU
-                                               : WaveInstCategory::IMMED);
-          w.instructions.emplace_back(static_cast<int64_t>(4 * i), cat, 1, 0);
+          svc->code.push_back("v_nop");
+          svc->code.push_back("s_endpgm");
+          bool saw_incomplete = false;
+          auto noop_cb = [](rocprofiler_thread_trace_decoder_record_type_t type,
+                            void* data, uint64_t, void* ud) {
+            if (type == ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO && data) {
+              auto info =
+                  *reinterpret_cast<rocprofiler_thread_trace_decoder_info_t*>(
+                      data);
+              if (info ==
+                  ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE)
+                *reinterpret_cast<bool*>(ud) = true;
+            }
+            return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+          };
+          Stitcher stitcher(svc, noop_cb, &saw_incomplete);
+          stitcher.setgfxip(12);
+          WaveDataInternal w(0, 0, 0, 0, {0, 1}, true);
+          w.bIsComplete = true;
+          const size_t anchor_code_idx =
+              anchor_mode == 1
+                  ? (svc->code.size() - 2)
+                  : (anchor_mode == 2
+                         ? (mode == 'w' ? static_cast<size_t>(kWaits / 2)
+                                        : static_cast<size_t>(2 * (kWaits / 2)))
+                         : svc->code.size());
+          for (size_t i = 0; i < svc->code.size(); ++i) {
+            if (mode == 'o' && svc->code[i] == "s_barrier_wait 0") continue;
+            if (i == anchor_code_idx)
+              w.pc_infos.push_back(
+                  {w.instructions.size(), {static_cast<uint64_t>(4 * i), 1}});
+            const auto cat =
+                (i == svc->code.size() - 1)
+                    ? WaveInstCategory::MSG
+                    : (i == svc->code.size() - 2 ? WaveInstCategory::VALU
+                                                 : WaveInstCategory::IMMED);
+            w.instructions.emplace_back(static_cast<int64_t>(4 * i), cat, 1, 0);
+          }
+          w.end_time = static_cast<int64_t>(4 * svc->code.size());
+          stitcher.stitch(w);
+          EXPECT_FALSE(saw_incomplete);
+          EXPECT_EQ(w.instructions.size(), svc->code.size());
+          // Plain-IMMED chain collapse + RunEndCache + O(1) chain-id anchor
+          // resolution bounds total lookahead steps linearly (~O(kWaits))
+          // instead of O(kWaits^2) (~260k) on unanchored and anchored chains.
+          EXPECT_LE(my_rocperf_tool_last_stitch_wait_lookahead_steps(),
+                    static_cast<uint64_t>(8 * kWaits + 64));
         }
-        w.end_time = static_cast<int64_t>(4 * svc->code.size());
-        stitcher.stitch(w);
-        EXPECT_FALSE(saw_incomplete);
-        EXPECT_EQ(w.instructions.size(), svc->code.size());
       }
     }
   }

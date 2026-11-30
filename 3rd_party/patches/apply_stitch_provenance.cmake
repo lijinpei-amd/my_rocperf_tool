@@ -54,6 +54,7 @@ extern \"C\"
 {
 static thread_local my_rocperf_tool_stitch_provenance_observer_t
     g_my_rocperf_tool_stitch_observer{nullptr, nullptr, nullptr};
+static thread_local uint64_t g_my_rocperf_tool_wait_lookahead_steps = 0;
 
 my_rocperf_tool_stitch_provenance_observer_t
 my_rocperf_tool_set_stitch_provenance_observer(
@@ -62,6 +63,11 @@ my_rocperf_tool_set_stitch_provenance_observer(
     auto prev = g_my_rocperf_tool_stitch_observer;
     g_my_rocperf_tool_stitch_observer = observer;
     return prev;
+}
+
+uint64_t my_rocperf_tool_last_stitch_wait_lookahead_steps(void)
+{
+    return g_my_rocperf_tool_wait_lookahead_steps;
 }
 }
 
@@ -215,12 +221,15 @@ inline bool is_skipped_category(InstCategory cat)
     };
     // Wave-scoped memoization for gfx12 barrier-wait lookahead: 0=active, 1=false, 2=true.
     std::unordered_map<WaitLookKey, uint8_t, WaitLookKeyHash> wait_lookahead_memo;
+    g_my_rocperf_tool_wait_lookahead_steps = 0;
     struct ImmedChainInfo
     {
         assemblyLinePtr end_la;
+        uint64_t chain_id = 0;
         size_t min_req = 0;
         size_t max_opt = 0;
     };
+    uint64_t next_immed_chain_id = 1;
     struct RunEndKey
     {
         uint64_t coid;
@@ -731,7 +740,7 @@ inline bool is_skipped_category(InstCategory cat)
                     {
                         if (!cur)
                         {
-                            info = {nullptr, 0, 0};
+                            info = {nullptr, next_immed_chain_id++, 0, 0};
                             break;
                         }
                         if (auto c_it = immed_chain_cache.find(cur->addr); c_it != immed_chain_cache.end())
@@ -741,12 +750,12 @@ inline bool is_skipped_category(InstCategory cat)
                         }
                         if (!is_skipped_category(cur->cat) && !is_plain_immed_code(cur))
                         {
-                            info = {cur, 0, 0};
+                            info = {cur, next_immed_chain_id++, 0, 0};
                             break;
                         }
                         if (!in_walk.emplace(cur->addr, true).second)
                         {
-                            info = {nullptr, 0, 0};
+                            info = {nullptr, next_immed_chain_id++, 0, 0};
                             break;
                         }
                         chain_lines.push_back(cur);
@@ -787,6 +796,7 @@ inline bool is_skipped_category(InstCategory cat)
 
                 for (;;)
                 {
+                    ++g_my_rocperf_tool_wait_lookahead_steps;
                     bool have_result = false;
                     while (idx < wave.instructions.size() &&
                            wave.instructions.at(idx).category == WaveInstCategory::TRAP)
@@ -859,27 +869,31 @@ inline bool is_skipped_category(InstCategory cat)
                             {
                                 if (auto anchor = explicit_pc_at(static_cast<int>(end_idx)))
                                 {
-                                    size_t min_a = 0;
-                                    size_t max_a = 0;
-                                    assemblyLinePtr cur = la;
-                                    while (cur && cur != chain.end_la)
+                                    assemblyLinePtr anchor_la = nullptr;
+                                    try
                                     {
-                                        while (cur && cur != chain.end_la && is_skipped_category(cur->cat))
-                                            cur = next_code(cur, false);
-                                        if (!cur || cur == chain.end_la) break;
-                                        if (anchor_matches(*anchor, cur->addr))
+                                        anchor_la = pctranslator->getcode(*anchor);
+                                        while (anchor_la && is_skipped_category(anchor_la->cat))
+                                            anchor_la = next_code(anchor_la, false);
+                                    }
+                                    catch (...)
+                                    {
+                                        anchor_la = nullptr;
+                                    }
+                                    if (anchor_la && is_plain_immed_code(anchor_la))
+                                    {
+                                        const ImmedChainInfo anchor_chain = get_immed_chain(anchor_la);
+                                        if (anchor_chain.chain_id == chain.chain_id &&
+                                            anchor_chain.min_req <= chain.min_req &&
+                                            anchor_chain.max_opt <= chain.max_opt)
                                         {
+                                            const size_t min_a = chain.min_req - anchor_chain.min_req;
+                                            const size_t max_a = chain.max_opt - anchor_chain.max_opt;
                                             anchor_resolved = true;
                                             result = (min_a <= avail && avail <= min_a + max_a);
                                             it->second = result ? 2 : 1;
                                             have_result = true;
-                                            break;
                                         }
-                                        if (is_opt_wait(cur))
-                                            max_a++;
-                                        else
-                                            min_a++;
-                                        cur = next_code(cur, false);
                                     }
                                 }
                                 else if (avail <= chain.min_req + chain.max_opt)

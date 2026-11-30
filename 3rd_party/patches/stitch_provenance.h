@@ -2,6 +2,8 @@
 
 #include "trace_decoder_types.h"
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -21,6 +23,9 @@ __attribute__((
     visibility("default"))) my_rocperf_tool_stitch_provenance_observer_t
 my_rocperf_tool_set_stitch_provenance_observer(
     my_rocperf_tool_stitch_provenance_observer_t observer);
+
+__attribute__((visibility("default"))) uint64_t
+my_rocperf_tool_last_stitch_wait_lookahead_steps(void);
 
 #ifdef __cplusplus
 }  // extern "C"
