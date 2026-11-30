@@ -3187,6 +3187,135 @@ TEST(DetectLoopsTest,
   }
 }
 
+// An inverted shared-header loop where the outer back-edge (0x10c -> 0x100)
+// runs first and the higher-address inner back-edge (0x11c -> 0x100) falls
+// through via a transfer block (0x120, 0x124 -> 0x108) into the outer closing
+// branch's non-taken fall-through must preserve 3 inner / 2 outer iterations
+// (identical to the inner-first control). The incidental 0x124 -> 0x108 edge
+// has 2 passes / 11 records when outer runs first (0x108 entered twice with no
+// prior [0x108, 0x124] records) and 3 passes / 11 records when inner runs
+// first (one initial partial mid-body pass at 0x118..0x11c before first 0x108).
+TEST(DetectLoopsTest,
+     InvertedSharedHeaderOuterFirstPreservesObservedInnerExit) {
+  constexpr BackEdge kOuter{kCodeObject, 0x10c, 0x100};
+  constexpr BackEdge kInner{kCodeObject, 0x11c, 0x100};
+  constexpr BackEdge kTransfer{kCodeObject, 0x124, 0x108};
+
+  for (bool outer_first : {true, false}) {
+    SCOPED_TRACE(outer_first ? "outer-first" : "inner-first-control");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    auto outer_taken = [&]() {
+      rec(0x100, kSalu);
+      rec(0x104, kNext);
+      rec(0x108, kSalu);
+      rec(0x10c, kJump);
+    };
+    auto inner_taken = [&]() {
+      rec(0x100, kSalu);
+      rec(0x104, kJump);
+      rec(0x118, kSalu);
+      rec(0x11c, kJump);
+    };
+    if (outer_first) {
+      outer_taken();
+      inner_taken();
+    } else {
+      inner_taken();
+      outer_taken();
+    }
+    rec(0x100, kSalu);
+    rec(0x104, kJump);
+    rec(0x118, kSalu);
+    rec(0x11c, kNext);
+    rec(0x120, kSalu);
+    rec(0x124, kJump);
+    rec(0x108, kSalu);
+    rec(0x10c, kNext);
+    rec(0x110, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    const DetectedLoop* outer = nullptr;
+    const DetectedLoop* inner = nullptr;
+    const DetectedLoop* transfer = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kOuter) outer = &loop;
+      if (loop.back_edge == kInner) inner = &loop;
+      if (loop.back_edge == kTransfer) transfer = &loop;
+    }
+    ASSERT_NE(outer, nullptr);
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(transfer, nullptr);
+    EXPECT_EQ(outer->stats.iteration_count, 2u);
+    EXPECT_EQ(outer->stats.total_inst_count, 10u);
+    EXPECT_EQ(inner->stats.iteration_count, 3u);
+    EXPECT_EQ(inner->stats.total_inst_count, 15u);
+    EXPECT_EQ(transfer->stats.iteration_count, outer_first ? 2u : 3u);
+    EXPECT_EQ(transfer->stats.total_inst_count, 11u);
+  }
+}
+
+// Prepending unrelated shared-header loop nests that populate exits_into must
+// not make close_transitively allocate a quadratic matrix or scan pairs on an
+// independent many-latch shared header with zero exit relationships of its own.
+TEST(DetectLoopsTest, UnrelatedHeaderExitsDoNotTriggerQuadraticPairScan) {
+  for (unsigned latches : {256u, 512u}) {
+    SCOPED_TRACE(latches);
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    insts.reserve(2u * latches + 32u);
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+      inst.duration = kDuration;
+    };
+    // Two independent 2-latch shared-header nests establishing exits_into pairs
+    // on headers 0x10 and 0x40 (completely unrelated to header 0x100).
+    for (uint64_t hdr : {0x10u, 0x40u}) {
+      add(hdr, kSalu);
+      add(hdr + 4u, kJump);
+      add(hdr, kSalu);
+      add(hdr + 4u, kNext);
+      add(hdr + 8u, kJump);
+      add(hdr, kSalu);
+      add(hdr + 4u, kNext);
+      add(hdr + 8u, kNext);
+    }
+    constexpr uint64_t kHeader = 0x100;
+    for (unsigned b = 0; b < latches; ++b) {
+      add(kHeader, kJump);
+      add(0x108u + 4u * b, kJump);
+    }
+    add(kHeader, kJump);
+    add(0x108u + 4u * latches, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    EXPECT_EQ(info.loops.size(), latches + 4u);
+    // Only the latches plus the small nests' closing branches/pairs may be
+    // checked — never O(latches^2) (~32k / ~131k).
+    EXPECT_LE(detail::last_detect_loops_shared_header_pair_checks(),
+              latches + 32u);
+    EXPECT_EQ(detail::last_detect_loops_transitive_visits(), 0u);
+  }
+}
+
 // Placing an outer exit guard past both closing branches (0x138 > 0x12c) and
 // reaching it on the final pass from a different conditional branch (0x124 ->
 // 0x138, or via cold trampoline 0x124 -> 0x130 -> 0x138) must retain the exit
