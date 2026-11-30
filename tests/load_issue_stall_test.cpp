@@ -2683,7 +2683,8 @@ TEST_F(
         << missing_target.err;
 
     // (b) Unfilled {1, {0, 0}} followed by a later valid explicit PC at index 2
-    //     resumes attribution cleanly at index 2 (0x1000).
+    //     resumes attribution cleanly at index 2 (0x1000) AND emits
+    //     Stitch Incomplete for the skipped record 1.
     auto resume_after_gap =
         run_native("gfx942_two_texts", 9, [](WaveDataInternal& w) {
           w.bIsComplete = true;
@@ -2693,6 +2694,8 @@ TEST_F(
           w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
         });
     EXPECT_EQ(resume_after_gap.exit_code, 0) << resume_after_gap.err;
+    EXPECT_NE(resume_after_gap.err.find("Stitch Incomplete"), std::string::npos)
+        << resume_after_gap.err;
     EXPECT_NE(
         resume_after_gap.out.find("\"addr\":\"0x200c\",\"inst\":\"s_endpgm\""),
         std::string::npos)
@@ -2700,6 +2703,65 @@ TEST_F(
     EXPECT_NE(resume_after_gap.out.find("\"addr\":\"0x1000\""),
               std::string::npos)
         << resume_after_gap.out;
+
+    // (b2) Two indirect-jump records with missing NEW_PC placeholders at
+    //      indices 1 and 2 skip index 1 to wave end, emitting Stitch Incomplete
+    //      while attributing 1 of 2 records; a complete 2-record wave with a
+    //      trailing {2, {0, 0}} emits no Stitch Incomplete.
+    auto skipped_to_end =
+        run_native("gfx942_two_texts", 9, [](WaveDataInternal& w) {
+          w.bIsComplete = true;
+          w.pc_infos = {{0, {0x200cu, 1}}, {1, {0, 0}}, {2, {0, 0}}};
+          w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::SALU, 4, 0);
+        });
+    EXPECT_EQ(skipped_to_end.exit_code, 0) << skipped_to_end.err;
+    EXPECT_NE(skipped_to_end.err.find("Stitch Incomplete"), std::string::npos)
+        << skipped_to_end.err;
+    EXPECT_NE(
+        skipped_to_end.err.find("[summary] 1 trace(s), 1 waves, 1 instruction"),
+        std::string::npos)
+        << skipped_to_end.err;
+
+    auto trailing_unfilled =
+        run_native("gfx942_two_texts", 9, [](WaveDataInternal& w) {
+          w.bIsComplete = true;
+          w.pc_infos = {{0, {0x200cu, 1}}, {1, {0x1000u, 1}}, {2, {0, 0}}};
+          w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
+        });
+    EXPECT_EQ(trailing_unfilled.exit_code, 0) << trailing_unfilled.err;
+    EXPECT_EQ(trailing_unfilled.err.find("Stitch Incomplete"),
+              std::string::npos)
+        << trailing_unfilled.err;
+    EXPECT_NE(trailing_unfilled.err.find(
+                  "[summary] 1 trace(s), 1 waves, 2 instructions"),
+              std::string::npos)
+        << trailing_unfilled.err;
+
+    // (b3) Unattributed prefix followed by a valid explicit PC at index 2
+    //      resumes stitching at index 2 (s_endpgm) while warning
+    //      Stitch Incomplete for the skipped prefix.
+    auto unattributed_prefix =
+        run_native("gfx942_classifier", 9, [](WaveDataInternal& w) {
+          w.bIsComplete = true;
+          w.pc_infos = {{2, {0x0cu, 1}}};
+          w.instructions.emplace_back(0, WaveInstCategory::SALU, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::SALU, 4, 0);
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+        });
+    EXPECT_EQ(unattributed_prefix.exit_code, 0) << unattributed_prefix.err;
+    EXPECT_NE(unattributed_prefix.err.find("Stitch Incomplete"),
+              std::string::npos)
+        << unattributed_prefix.err;
+    EXPECT_NE(unattributed_prefix.err.find(
+                  "[summary] 1 trace(s), 1 waves, 1 instructions"),
+              std::string::npos)
+        << unattributed_prefix.err;
+    EXPECT_NE(
+        unattributed_prefix.out.find("\"addr\":\"0xc\",\"inst\":\"s_endpgm\""),
+        std::string::npos)
+        << unattributed_prefix.out;
 
     // (c) Unresolved raw PC {1, {0x1c, 0}} after final instruction 0x200c fails
     //     on raw PC 0x1c without also blaming unexecuted OOB fall-through
@@ -2719,8 +2781,31 @@ TEST_F(
         << raw_after_end.err;
 
     // (d) Category mismatch stopping stitching early at index 1 (s_branch at
-    //     0x04 mismatched by SALU) must still validate a later out-of-range
-    //     explicit PC {2, {0x3000, 1}} and fail with exit 1.
+    //     0x04 mismatched by SALU) must resume at a later valid explicit PC
+    //     {2, {0x0c, 1}} (emitting Stitch Incomplete for the skipped index 1),
+    //     and still fail with exit 1 when the later explicit PC is OOB
+    //     ({2, {0x3000, 1}}).
+    auto valid_late_after_mismatch =
+        run_native("gfx942_classifier", 9, [](WaveDataInternal& w) {
+          w.bIsComplete = true;
+          w.pc_infos = {{0, {0x00u, 1}}, {2, {0x0cu, 1}}};
+          w.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::SALU, 4, 0);
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+        });
+    EXPECT_EQ(valid_late_after_mismatch.exit_code, 0)
+        << valid_late_after_mismatch.err;
+    EXPECT_NE(valid_late_after_mismatch.err.find("Stitch Incomplete"),
+              std::string::npos)
+        << valid_late_after_mismatch.err;
+    EXPECT_NE(valid_late_after_mismatch.out.find("\"addr\":\"0x0\""),
+              std::string::npos)
+        << valid_late_after_mismatch.out;
+    EXPECT_NE(valid_late_after_mismatch.out.find(
+                  "\"addr\":\"0xc\",\"inst\":\"s_endpgm\""),
+              std::string::npos)
+        << valid_late_after_mismatch.out;
+
     auto late_oob_after_mismatch =
         run_native("gfx942_classifier", 9, [](WaveDataInternal& w) {
           w.bIsComplete = true;

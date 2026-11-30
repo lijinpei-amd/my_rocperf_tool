@@ -211,6 +211,28 @@ inline bool is_skipped_category(InstCategory cat)
         return true;
     };
 
+    auto matched_count = [&]() -> size_t
+    {
+        return inst_index > skipped_stitchs ? static_cast<size_t>(inst_index - skipped_stitchs) : 0u;
+    };
+
+    auto resume_at_next_pc_info = [&]() -> bool
+    {
+        while (pc_info_index < wave.pc_infos.size() && wave.pc_infos.at(pc_info_index).first <= inst_index)
+            pc_info_index++;
+        if (pc_info_index >= wave.pc_infos.size()) return false;
+        auto next_inst = wave.pc_infos.at(pc_info_index).first;
+        if (next_inst >= static_cast<int>(insts.size())) return false;
+        skipped_stitchs += next_inst - inst_index;
+        inst_index = next_inst;
+        line = nullptr;
+        next = nullptr;
+        next_failed_pc.reset();
+        num_failed_stitches = 0;
+        in_mismatch_scan = false;
+        return true;
+    };
+
     auto validate_remaining_pc_infos = [&]()
     {
         for (size_t k = pc_info_index; k < wave.pc_infos.size(); ++k)
@@ -231,6 +253,9 @@ inline bool is_skipped_category(InstCategory cat)
         }
     };
 
+    bool wave_not_finished = false;
+    for (;;)
+    {
     while (inst_index < insts.size() && num_failed_stitches < MAX_FAILED_STTICHES)
     {
         while (pc_info_index < wave.pc_infos.size() && wave.pc_infos.at(pc_info_index).first <= inst_index)
@@ -255,7 +280,7 @@ inline bool is_skipped_category(InstCategory cat)
                         {
                             pc_info_index++;
                             validate_remaining_pc_infos();
-                            return {inst_index, barrier_gap};
+                            return {matched_count(), barrier_gap};
                         }
                     }
                     pc_info_index++;
@@ -283,7 +308,7 @@ inline bool is_skipped_category(InstCategory cat)
                         {
                             pc_info_index++;
                             validate_remaining_pc_infos();
-                            return {inst_index, barrier_gap};
+                            return {matched_count(), barrier_gap};
                         }
                     }
                 }
@@ -378,8 +403,9 @@ inline bool is_skipped_category(InstCategory cat)
 
         if (!line || inst.category == WaveInstCategory::WAVE_NOT_FINISHED)
         {
-            if (!line && inst.category != WaveInstCategory::WAVE_NOT_FINISHED &&
-                cur_failed_pc && !in_mismatch_scan)
+            if (inst.category == WaveInstCategory::WAVE_NOT_FINISHED)
+                wave_not_finished = true;
+            else if (!line && cur_failed_pc && !in_mismatch_scan)
                 notify_stitch_required_failure(*cur_failed_pc);
             break;
         }
@@ -497,12 +523,16 @@ inline bool is_skipped_category(InstCategory cat)
         }")
   _apply_unique_replace(_src "${_old_5}" "${_new_5}" "stitchWave-matched-flag")
 
-  # Hunk 5b: Validate any remaining explicit PCs when stitchWave exits early
-  # (e.g. after a category mismatch break or MAX_FAILED_STTICHES).
+  # Hunk 5b: Resume stitching at any later explicit PC after an early stop
+  # (other than WAVE_NOT_FINISHED), validate any remaining explicit PCs, and
+  # return the matched count (excluding skipped records) so STITCH_INCOMPLETE
+  # fires whenever records were skipped.
   set(_old_5b "    return {inst_index, barrier_gap};
 }")
-  set(_new_5b "    validate_remaining_pc_infos();
-    return {inst_index, barrier_gap};
+  set(_new_5b "    if (wave_not_finished || !resume_at_next_pc_info()) break;
+    }
+    validate_remaining_pc_infos();
+    return {matched_count(), barrier_gap};
 }")
   _apply_unique_replace(_src "${_old_5b}" "${_new_5b}" "stitchWave-validate-remaining-pcs")
 

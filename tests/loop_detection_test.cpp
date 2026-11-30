@@ -1591,6 +1591,64 @@ TEST(DetectLoopsTest,
   }
 }
 
+// A first-time detour on the final pass (0x104 -> 0x118 -> 0x120) that rejoins
+// a previously observed out-of-line exit guard (0x120, outside [0x100, 0x110])
+// must wake the dormant shared header and preserve 6 inner / 2 outer passes.
+TEST(DetectLoopsTest,
+     DetourRejoiningOutOfLineExitGuardPreservesSharedHeaderNesting) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kInnerBranch = 0x108;
+  constexpr uint64_t kOuterBranch = 0x110;
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kHeader};
+
+  for (bool detour : {false, true}) {
+    SCOPED_TRACE(detour ? "detour" : "direct");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+      inst.duration = kDuration;
+    };
+
+    for (int outer = 0; outer < 2; ++outer) {
+      for (int inner = 0; inner < 3; ++inner) {
+        add(kHeader, kSalu);
+        add(0x104, kSalu);
+        if (inner < 2)
+          add(kInnerBranch, kJump);
+        else if (detour && outer == 1)
+          add(0x118, kJump);
+      }
+      add(0x120, kSalu);
+      if (outer == 0) add(kOuterBranch, kJump);
+    }
+    add(0x124, kSalu);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave);
+    ASSERT_EQ(info.loops.size(), 2u);
+    const DetectedLoop* inner_loop = nullptr;
+    const DetectedLoop* outer_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner_loop = &loop;
+      if (loop.back_edge == kOuter) outer_loop = &loop;
+    }
+    ASSERT_NE(inner_loop, nullptr);
+    ASSERT_NE(outer_loop, nullptr);
+    EXPECT_EQ(inner_loop->stats.iteration_count, 6u);
+    EXPECT_EQ(inner_loop->stats.total_inst_count, 16u);
+    EXPECT_EQ(outer_loop->stats.iteration_count, 2u);
+    EXPECT_EQ(outer_loop->stats.total_inst_count, 17u);
+  }
+}
+
 // Invoking many shared-header nests twice with a long straight-line section
 // between the calls must keep dormant headers bounded instead of retaining
 // intervening instructions per header.
