@@ -337,5 +337,61 @@ TEST(DetectLoopsTest, SelfEdgeLoopCountsEveryExecution) {
   }
 }
 
+TEST(DetectLoopsTest, TakenBranchBeforeNullPcPlaceholderIsUnknownTarget) {
+  constexpr BackEdge kSelf{kCodeObject, kLoopHeader, kLoopHeader};
+  constexpr BackEdge kBody{kCodeObject, kLoopBranch, kLoopHeader};
+
+  // Partial wave ending in two taken self-branches followed by {0, 0}.
+  {
+    WaveBuilder builder;
+    builder.inst(kLoopHeader, kJump).inst(kLoopHeader, kJump).null_pc();
+    auto info = detect_loops(builder.wave());
+    ASSERT_EQ(info.loops.size(), 1u);
+    EXPECT_EQ(info.loops[0].back_edge, kSelf);
+    EXPECT_EQ(info.loops[0].stats.iteration_count, 2u);
+    EXPECT_EQ(info.loops[0].stats.total_inst_count, 2u);
+    EXPECT_EQ(info.loops[0].stats.total_duration, 2u * kDuration);
+  }
+
+  // Multi-instruction loop whose second closing JUMP lands on {0, 0}.
+  {
+    WaveBuilder builder;
+    builder.inst(kPrologue, kSalu)
+        .iteration(/*branch_taken=*/true)
+        .iteration(/*branch_taken=*/true)
+        .null_pc();
+    auto info = detect_loops(builder.wave());
+    ASSERT_EQ(info.loops.size(), 1u);
+    expect_body_loop(info.loops[0], 2);
+  }
+
+  // Only adjacent attributed records establish a back-edge: a JUMP followed
+  // immediately by {0, 0} then the header must not synthesize a loop.
+  {
+    WaveBuilder builder;
+    builder.inst(kPrologue, kSalu)
+        .iteration(/*branch_taken=*/true)
+        .null_pc()
+        .iteration(/*branch_taken=*/false)
+        .inst(kEpilogue, kSalu);
+    EXPECT_TRUE(detect_loops(builder.wave()).loops.empty());
+  }
+
+  // An already-established loop followed by a {0, 0} gap between JUMP and the
+  // next header still closes the preceding pass instead of merging them.
+  {
+    WaveBuilder builder;
+    builder.inst(kPrologue, kSalu)
+        .iteration(/*branch_taken=*/true)
+        .iteration(/*branch_taken=*/true)
+        .null_pc()
+        .iteration(/*branch_taken=*/false)
+        .inst(kEpilogue, kSalu);
+    auto info = detect_loops(builder.wave());
+    ASSERT_EQ(info.loops.size(), 1u);
+    expect_body_loop(info.loops[0], 3);
+  }
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool

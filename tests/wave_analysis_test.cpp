@@ -617,12 +617,14 @@ TEST(WaveAnalysisTest, PreservesConsecutiveSamePcBranches) {
 TEST(WaveAnalysisTest, CoalescesOnlyContiguousClassicBarrierMessageImmedPair) {
   constexpr uint64_t kBarrierValid = 0x100;
   constexpr uint64_t kBarrierReversed = 0x104;
-  constexpr uint64_t kBarrierSameCat = 0x108;
-  constexpr uint64_t kBarrierGap = 0x10c;
-  constexpr uint64_t kNonBarrierPair = 0x110;
+  constexpr uint64_t kBarrierSameMsg = 0x108;
+  constexpr uint64_t kBarrierSameImmed = 0x10c;
+  constexpr uint64_t kBarrierGap = 0x110;
+  constexpr uint64_t kNonBarrierPair = 0x114;
   KindTable table{{{kBarrierValid, kBarrierKind},
                    {kBarrierReversed, kBarrierKind},
-                   {kBarrierSameCat, kBarrierKind},
+                   {kBarrierSameMsg, kBarrierKind},
+                   {kBarrierSameImmed, kBarrierKind},
                    {kBarrierGap, kBarrierKind}}};
 
   WaveBuilder b;
@@ -635,14 +637,17 @@ TEST(WaveAnalysisTest, CoalescesOnlyContiguousClassicBarrierMessageImmedPair) {
   b.at(kBarrierReversed, kImmed, /*time=*/20, /*duration=*/4, /*stall=*/1)
       .at(kBarrierReversed, kMessage, /*time=*/24, /*duration=*/6, /*stall=*/1);
   // Same category (MESSAGE + MESSAGE) at classic barrier -> separate (2).
-  b.at(kBarrierSameCat, kMessage, /*time=*/40, /*duration=*/4, /*stall=*/0)
-      .at(kBarrierSameCat, kMessage, /*time=*/44, /*duration=*/4, /*stall=*/0);
+  b.at(kBarrierSameMsg, kMessage, /*time=*/40, /*duration=*/4, /*stall=*/0)
+      .at(kBarrierSameMsg, kMessage, /*time=*/44, /*duration=*/4, /*stall=*/0);
+  // Same category (IMMED + IMMED) at classic barrier -> separate (2).
+  b.at(kBarrierSameImmed, kImmed, /*time=*/60, /*duration=*/4, /*stall=*/1)
+      .at(kBarrierSameImmed, kImmed, /*time=*/64, /*duration=*/4, /*stall=*/1);
   // Timing gap between MESSAGE and IMMED at classic barrier -> separate (2).
-  b.at(kBarrierGap, kMessage, /*time=*/60, /*duration=*/4, /*stall=*/1)
-      .at(kBarrierGap, kImmed, /*time=*/68, /*duration=*/6, /*stall=*/2);
+  b.at(kBarrierGap, kMessage, /*time=*/80, /*duration=*/4, /*stall=*/1)
+      .at(kBarrierGap, kImmed, /*time=*/88, /*duration=*/6, /*stall=*/2);
   // Contiguous MESSAGE + IMMED at non-barrier PC -> separate (2).
-  b.at(kNonBarrierPair, kMessage, /*time=*/80, /*duration=*/4, /*stall=*/0)
-      .at(kNonBarrierPair, kImmed, /*time=*/84, /*duration=*/4, /*stall=*/0);
+  b.at(kNonBarrierPair, kMessage, /*time=*/100, /*duration=*/4, /*stall=*/0)
+      .at(kNonBarrierPair, kImmed, /*time=*/104, /*duration=*/4, /*stall=*/0);
 
   WaveAnalysisOptions options;
   options.detect_loops = false;
@@ -652,11 +657,11 @@ TEST(WaveAnalysisTest, CoalescesOnlyContiguousClassicBarrierMessageImmedPair) {
   analysis.add_wave(b.wave());
   auto result = std::move(analysis).finish();
 
-  EXPECT_EQ(result.counts.insts, 1u + 2u + 2u + 2u + 2u);
+  EXPECT_EQ(result.counts.insts, 1u + 2u + 2u + 2u + 2u + 2u);
   ASSERT_TRUE(result.inst_profile.has_value());
   auto groups = std::move(*result.inst_profile).groups();
   ASSERT_EQ(groups.size(), 1u);
-  ASSERT_EQ(groups[0].rows.size(), 5u);
+  ASSERT_EQ(groups[0].rows.size(), 6u);
 
   EXPECT_EQ(groups[0].rows[0].pc.address, kBarrierValid);
   EXPECT_EQ(groups[0].rows[0].sums.n, 1u);
@@ -667,17 +672,80 @@ TEST(WaveAnalysisTest, CoalescesOnlyContiguousClassicBarrierMessageImmedPair) {
   EXPECT_EQ(groups[0].rows[1].sums.n, 2u);
   EXPECT_EQ(groups[0].rows[1].sums.dur, 10u);
 
-  EXPECT_EQ(groups[0].rows[2].pc.address, kBarrierSameCat);
+  EXPECT_EQ(groups[0].rows[2].pc.address, kBarrierSameMsg);
   EXPECT_EQ(groups[0].rows[2].sums.n, 2u);
   EXPECT_EQ(groups[0].rows[2].sums.dur, 8u);
 
-  EXPECT_EQ(groups[0].rows[3].pc.address, kBarrierGap);
+  EXPECT_EQ(groups[0].rows[3].pc.address, kBarrierSameImmed);
   EXPECT_EQ(groups[0].rows[3].sums.n, 2u);
-  EXPECT_EQ(groups[0].rows[3].sums.dur, 10u);
+  EXPECT_EQ(groups[0].rows[3].sums.dur, 8u);
 
-  EXPECT_EQ(groups[0].rows[4].pc.address, kNonBarrierPair);
+  EXPECT_EQ(groups[0].rows[4].pc.address, kBarrierGap);
   EXPECT_EQ(groups[0].rows[4].sums.n, 2u);
-  EXPECT_EQ(groups[0].rows[4].sums.dur, 8u);
+  EXPECT_EQ(groups[0].rows[4].sums.dur, 10u);
+
+  EXPECT_EQ(groups[0].rows[5].pc.address, kNonBarrierPair);
+  EXPECT_EQ(groups[0].rows[5].sums.n, 2u);
+  EXPECT_EQ(groups[0].rows[5].sums.dur, 8u);
+}
+
+TEST(WaveAnalysisTest,
+     BarrierImmedPairStaysSeparateAndNullPairNeverClassifies) {
+  constexpr uint64_t kBarrierPc = 0x100;
+  int null_pc_queries = 0;
+  auto classifier = [&](const rocprofiler_thread_trace_decoder_pc_t& pc) {
+    if (pc.code_object_id == 0) {
+      null_pc_queries++;
+      return kBarrierKind;
+    }
+    return pc.address == kBarrierPc ? kBarrierKind : InstKind{};
+  };
+
+  // Build records directly so {0, 0} carries a contiguous MESSAGE + IMMED pair
+  // (exercises the attributed-PC guard in coalesce_barrier_tokens) followed by
+  // two contiguous IMMED records at a classic-barrier PC (exercises the
+  // cur.category == MESSAGE guard).
+  std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+  auto push = [&](rocprofiler_thread_trace_decoder_pc_t p, Category cat,
+                  int64_t time, int32_t dur) {
+    rocprofiler_thread_trace_decoder_inst_t inst{};
+    inst.pc = p;
+    inst.category = cat;
+    inst.time = time;
+    inst.duration = dur;
+    insts.push_back(inst);
+  };
+  push({0, 0}, kMessage, /*time=*/0, /*dur=*/4);
+  push({0, 0}, kImmed, /*time=*/4, /*dur=*/4);
+  push(pc(kBarrierPc), kImmed, /*time=*/10, /*dur=*/4);
+  push(pc(kBarrierPc), kImmed, /*time=*/14, /*dur=*/4);
+
+  rocprofiler_thread_trace_decoder_wave_t wave{};
+  wave.instructions_array = insts.data();
+  wave.instructions_size = insts.size();
+
+  WaveAnalysisOptions options;
+  options.detect_loops = false;
+  options.inst_profile = InstProfileKind::Dynamic;
+  options.aggregate = AggregateScope::All;
+  WaveAnalysis analysis(options, classifier);
+  analysis.add_wave(wave);
+  auto result = std::move(analysis).finish();
+
+  EXPECT_EQ(null_pc_queries, 0);
+  EXPECT_EQ(result.counts.insts, 2u);
+  ASSERT_TRUE(result.inst_profile.has_value());
+  auto groups = std::move(*result.inst_profile).groups();
+  ASSERT_EQ(groups.size(), 1u);
+  ASSERT_EQ(groups[0].rows.size(), 2u);
+  EXPECT_EQ(groups[0].rows[0].pc.address, kBarrierPc);
+  EXPECT_EQ(groups[0].rows[0].occurrence, 1u);
+  EXPECT_EQ(groups[0].rows[0].sums.n, 1u);
+  EXPECT_EQ(groups[0].rows[0].sums.dur, 4u);
+  EXPECT_EQ(groups[0].rows[1].pc.address, kBarrierPc);
+  EXPECT_EQ(groups[0].rows[1].occurrence, 2u);
+  EXPECT_EQ(groups[0].rows[1].sums.n, 1u);
+  EXPECT_EQ(groups[0].rows[1].sums.dur, 4u);
 }
 
 TEST(WaveAnalysisTest, SamePcBranchesCoexistWithBarrierPairAndNullPc) {
@@ -691,10 +759,11 @@ TEST(WaveAnalysisTest, SamePcBranchesCoexistWithBarrierPairAndNullPc) {
   b.at(kBarrierPc, kMessage, /*time=*/0, /*duration=*/5, /*stall=*/2)
       .at(kBarrierPc, kImmed, /*time=*/5, /*duration=*/7, /*stall=*/3)
       .null_pc()
-      // Three consecutive self-branch executions stay separate (3 occurrences).
+      // Three consecutive taken self-branch executions stay separate, with the
+      // final taken JUMP landing immediately before a trailing {0, 0} record.
       .at(kSelfBranchPc, kJump, /*time=*/20, /*duration=*/4, /*stall=*/0)
       .at(kSelfBranchPc, kJump, /*time=*/24, /*duration=*/4, /*stall=*/0)
-      .at(kSelfBranchPc, kNext, /*time=*/28, /*duration=*/4, /*stall=*/0)
+      .at(kSelfBranchPc, kJump, /*time=*/28, /*duration=*/4, /*stall=*/0)
       .null_pc();
 
   WaveAnalysisOptions options;
@@ -723,6 +792,8 @@ TEST(WaveAnalysisTest, SamePcBranchesCoexistWithBarrierPairAndNullPc) {
   ASSERT_EQ(result.wave_loops[0].loops.size(), 1u);
   EXPECT_EQ(result.wave_loops[0].loops[0].back_edge, kSelfEdge);
   EXPECT_EQ(result.wave_loops[0].loops[0].stats.iteration_count, 3u);
+  EXPECT_EQ(result.wave_loops[0].loops[0].stats.total_inst_count, 3u);
+  EXPECT_EQ(result.wave_loops[0].loops[0].stats.total_duration, 12u);
 }
 
 }  // namespace

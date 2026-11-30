@@ -17,26 +17,32 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
   result.simd = wave.simd;
   result.wave_id = wave.wave_id;
 
+  // Only adjacent attributed records provide back-edge evidence. An immediate
+  // fully-null {0, 0} placeholder (such as an unfinished or unstitched tail in
+  // a partial wave) leaves the branch target unknown rather than aborting.
+  // Nonzero raw PCs (code_object_id == 0, address != 0) remain an attribution
+  // invariant violation.
+  auto back_edge_at = [&wave](size_t i) -> std::optional<BackEdge> {
+    const auto& inst = wave.instructions_array[i];
+    if (inst.category != ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP ||
+        i + 1 >= wave.instructions_size)
+      return std::nullopt;
+    const auto& next = wave.instructions_array[i + 1];
+    if (is_null_pc(next)) return std::nullopt;
+    assert(next.pc.code_object_id != 0 &&
+           "JUMP successor must have an attributed PC or be null");
+    if (next.pc.code_object_id == inst.pc.code_object_id &&
+        next.pc.address <= inst.pc.address) {
+      return BackEdge{inst.pc.code_object_id, inst.pc.address, next.pc.address};
+    }
+    return std::nullopt;
+  };
+
   // Pass 1: discover all back-edges.
   llvm::DenseMap<BackEdge, LoopStats> loop_map;
   for (size_t i = 0; i + 1 < wave.instructions_size; i++) {
-    const auto& inst = wave.instructions_array[i];
-    if (is_null_pc(inst)) continue;
-    if (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP) {
-      const auto& next = wave.instructions_array[i + 1];
-      // The successor record is the branch target. An unattributed successor
-      // (code_object_id 0) compares unequal below and drops the back-edge
-      // silently, so trip on it rather than under-report. This covers both
-      // fully-null records and the decoder's {addr != 0, code_object_id == 0}
-      // form, which is_null_pc alone would let through.
-      assert(next.pc.code_object_id != 0 &&
-             "JUMP successor must have an attributed PC");
-      if (next.pc.code_object_id == inst.pc.code_object_id &&
-          next.pc.address <= inst.pc.address) {
-        BackEdge edge{inst.pc.code_object_id, inst.pc.address, next.pc.address};
-        loop_map.try_emplace(edge, LoopStats{});
-      }
-    }
+    if (is_null_pc(wave.instructions_array[i])) continue;
+    if (auto edge = back_edge_at(i)) loop_map.try_emplace(*edge, LoopStats{});
   }
 
   if (loop_map.empty()) return result;
@@ -62,20 +68,13 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
 
   for (size_t i = 0; i < wave.instructions_size; i++) {
     const auto& inst = wave.instructions_array[i];
-    if (is_null_pc(inst)) continue;
+    if (is_null_pc(inst)) {
+      for (auto& [_, active] : active_iters) active.prev_in_body = false;
+      continue;
+    }
 
     uint32_t idle = compute_idle(inst, last_time);
-
-    std::optional<BackEdge> taken_back_edge;
-    if (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP &&
-        i + 1 < wave.instructions_size) {
-      const auto& next = wave.instructions_array[i + 1];
-      if (next.pc.code_object_id == inst.pc.code_object_id &&
-          next.pc.address <= inst.pc.address) {
-        taken_back_edge =
-            BackEdge{inst.pc.code_object_id, inst.pc.address, next.pc.address};
-      }
-    }
+    auto taken_back_edge = back_edge_at(i);
 
     for (auto& [edge, active] : active_iters) {
       if (!edge.contains(inst.pc)) {

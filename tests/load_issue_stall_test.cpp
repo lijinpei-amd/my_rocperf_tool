@@ -1127,5 +1127,106 @@ TEST_F(LoadIssueStallTest,
   EXPECT_NE(serial.out.find("\"se_id\":4"), std::string::npos) << serial.out;
 }
 
+TEST_F(LoadIssueStallTest,
+       PartialWaveWithInfoAndJumpBeforeNullPcReportsInLoopModes) {
+  add_code_object("run", 1);
+  const std::string partial_path = add_trace("run", 0, 1, "partial");
+  add_trace("run", 1, 2, "good");
+
+  auto make_decode_fn = []() -> DecodeTraceFn {
+    return [](rocprof_trace_decoder_se_data_callback_t se_cb,
+              rocprof_trace_decoder_trace_callback_t trace_cb,
+              rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata) {
+      const std::string tag = read_se_bytes(se_cb, userdata);
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      if (tag == "partial") {
+        // INFO precedes the partial wave whose final attributed JUMP lands on
+        // an ordinary {0, 0} placeholder record.
+        auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_WAVE_INCOMPLETE;
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1,
+                 userdata);
+        WaveBuilder wb;
+        wb.at(kAddrSBranch, kJump, /*time=*/0, /*duration=*/4, /*stall=*/0)
+            .at(kAddrSBranch, kJump, /*time=*/4, /*duration=*/4, /*stall=*/0)
+            .null_pc();
+        auto w = wb.wave();
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      }
+
+      // Surviving good trace with a 2-iteration loop [kAddrVNop, kAddrSBranch].
+      WaveBuilder wb;
+      wb.at(kAddrVNop, kValu, /*time=*/0, /*duration=*/4, /*stall=*/0)
+          .at(kAddrSBranch, kJump, /*time=*/4, /*duration=*/4, /*stall=*/0)
+          .at(kAddrVNop, kValu, /*time=*/8, /*duration=*/4, /*stall=*/0)
+          .at(kAddrSBranch, kNext, /*time=*/12, /*duration=*/4, /*stall=*/0)
+          .at(kAddrSEndpgm, kImmed, /*time=*/16, /*duration=*/4, /*stall=*/0);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+  };
+
+  for (ReportKind kind : {ReportKind::LoopSummary, ReportKind::LoopDetail}) {
+    ReportConfig cfg;
+    cfg.report = kind;
+    cfg.aggregate = AggregateScope::All;
+    cfg.format = ReportFormat::Json;
+
+    WaveAnalysisOptions opts;
+    opts.detect_loops = true;
+    opts.aggregate = AggregateScope::All;
+    opts.wave_loop_rows = false;
+
+    CliRunOptions serial_opts;
+    serial_opts.jobs = 1;
+    serial_opts.decode_fn = make_decode_fn();
+    auto serial = invoke(cfg, opts, serial_opts);
+
+    CliRunOptions parallel_opts;
+    parallel_opts.jobs = 4;
+    parallel_opts.decode_fn = make_decode_fn();
+    auto parallel = invoke(cfg, opts, parallel_opts);
+
+    EXPECT_EQ(serial.exit_code, 0);
+    EXPECT_EQ(parallel.exit_code, 0);
+    EXPECT_EQ(serial.out, parallel.out);
+    EXPECT_EQ(serial.err, parallel.err);
+
+    const std::string expected_err =
+        "WARNING: " + partial_path + ": " +
+        rocprof_trace_decoder_get_info_string(
+            ROCPROFILER_THREAD_TRACE_DECODER_INFO_WAVE_INCOMPLETE) +
+        "\n"
+        "[summary] 2 trace(s), 2 waves, 7 instructions decoded; "
+        "2 loop instance(s) in 2 wave(s)\n";
+    EXPECT_EQ(serial.err, expected_err);
+
+    // Partial wave's self-loop (0x4..0x4, 2 iterations, 8 cycles) and good
+    // trace's loop (0x0..0x4, 2 iterations, 16 cycles) both appear in stdout.
+    EXPECT_NE(serial.out.find("\"target_addr\":\"0x4\",\"source_addr\":\"0x4\""
+                              ",\"code_object\":1"),
+              std::string::npos)
+        << serial.out;
+    EXPECT_NE(serial.out.find("\"iterations\":2,\"total_duration\":8"),
+              std::string::npos)
+        << serial.out;
+    EXPECT_NE(serial.out.find("\"target_addr\":\"0x0\",\"source_addr\":\"0x4\""
+                              ",\"code_object\":1"),
+              std::string::npos)
+        << serial.out;
+    EXPECT_NE(serial.out.find("\"iterations\":2,\"total_duration\":16"),
+              std::string::npos)
+        << serial.out;
+    if (kind == ReportKind::LoopDetail) {
+      EXPECT_NE(serial.out.find("\"addr\":\"0x4\",\"inst\":\"s_branch 0\","
+                                "\"n\":2,\"dur\":8"),
+                std::string::npos)
+          << serial.out;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool
