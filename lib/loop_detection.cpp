@@ -124,42 +124,41 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
     };
 
     llvm::DenseMap<BackEdge, llvm::SmallDenseSet<PcKey, 16>> taken_pass_pcs;
-    llvm::DenseMap<HeaderKey, llvm::SmallDenseSet<EdgeKey, 4>>
-        union_outside_edges;
+    llvm::DenseMap<HeaderKey, llvm::SmallDenseSet<EdgeKey, 16>>
+        union_taken_edges;
     llvm::DenseMap<PcKey, llvm::SmallVector<HeaderKey, 2>>
-        outside_taken_headers_by_pc;
+        taken_headers_by_target;
 
-    // Sub-pass A: collect taken-pass PC sets and wave-wide out-of-range
+    // Sub-pass A: collect taken-pass PC sets and wave-wide consecutive
     // (code_object_id, address) transitions strictly from actual taken passes
     // [header_idx, back_edge_idx], without retaining any state across exits or
     // between invocations.
     {
       llvm::DenseMap<HeaderKey, size_t> last_header_index;
 
-      auto ingest_taken_span = [&](const BackEdge& edge,
-                                   const HeaderKey& header,
-                                   std::optional<size_t> start_idx,
-                                   size_t end_idx) {
-        auto& pcs = taken_pass_pcs[edge];
-        if (start_idx) {
-          std::optional<PcKey> last_pc;
-          for (size_t k = *start_idx; k <= end_idx; ++k) {
-            const auto& rec = wave.instructions_array[k];
-            if (is_null_pc(rec)) continue;
-            const PcKey pc_k{rec.pc.code_object_id, rec.pc.address};
-            pcs.insert(pc_k);
-            if (!in_header_range(header, pc_k) && last_pc) {
-              if (union_outside_edges[header].insert({*last_pc, pc_k}).second) {
-                auto& hdrs = outside_taken_headers_by_pc[pc_k];
-                if (std::find(hdrs.begin(), hdrs.end(), header) == hdrs.end())
-                  hdrs.push_back(header);
+      auto ingest_taken_span =
+          [&](const BackEdge& edge, const HeaderKey& header,
+              std::optional<size_t> start_idx, size_t end_idx) {
+            auto& pcs = taken_pass_pcs[edge];
+            if (start_idx) {
+              std::optional<PcKey> last_pc;
+              for (size_t k = *start_idx; k <= end_idx; ++k) {
+                const auto& rec = wave.instructions_array[k];
+                if (is_null_pc(rec)) continue;
+                const PcKey pc_k{rec.pc.code_object_id, rec.pc.address};
+                pcs.insert(pc_k);
+                if (last_pc &&
+                    union_taken_edges[header].insert({*last_pc, pc_k}).second &&
+                    pc_k != header) {
+                  auto& hdrs = taken_headers_by_target[pc_k];
+                  if (std::find(hdrs.begin(), hdrs.end(), header) == hdrs.end())
+                    hdrs.push_back(header);
+                }
+                last_pc = pc_k;
               }
             }
-            last_pc = pc_k;
-          }
-        }
-        pcs.insert({edge.code_object_id, edge.source_addr});
-      };
+            pcs.insert({edge.code_object_id, edge.source_addr});
+          };
 
       for (size_t i = 0; i < wave.instructions_size; ++i) {
         const auto& inst = wave.instructions_array[i];
@@ -188,58 +187,67 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
       }
     }
 
-    // Sub-pass B: track closing-branch exit order, post-exit PCs, and confirmed
-    // exit-pass PCs using the complete wave-wide union_outside_edges. Leaving
-    // [header, max_source] via a transition not seen on a taken pass moves the
-    // header out of active pass_states into dormant pending_exits (doing zero
-    // work across intervening code or epilogues). If execution returns strictly
-    // inside (header, max_source], or rejoins an out-of-range taken PC via an
-    // observed taken-pass edge from the pre-detour origin `last_pc`, the header
-    // wakes back up as a temporary detour; otherwise pending_exits commits to
-    // exit_pass_pcs on header re-entry, a non-CONTEXT null gap, or wave end.
-    // Passes remaining active in pass_states at wave end are unfinished and
-    // never fabricate an exit.
+    // Precompute per-header discriminating taken PCs (present in some, but not
+    // all, edges' taken_pass_pcs) in linear time so confirmed exit passes store
+    // only tiny ordered discriminating entries.
+    llvm::DenseMap<HeaderKey, llvm::DenseSet<PcKey>> discriminating_taken_pcs;
+    for (const HeaderKey& header : shared_headers) {
+      const auto& edges = edges_by_header[header];
+      llvm::SmallDenseMap<PcKey, size_t, 32> pc_edge_counts;
+      for (const BackEdge& edge : edges) {
+        if (const auto it = taken_pass_pcs.find(edge);
+            it != taken_pass_pcs.end()) {
+          for (const PcKey& pc : it->second) pc_edge_counts[pc]++;
+        }
+      }
+      auto& disc = discriminating_taken_pcs[header];
+      for (const auto& [pc, cnt] : pc_edge_counts) {
+        if (cnt > 0 && cnt < edges.size()) disc.insert(pc);
+      }
+    }
+
+    // Sub-pass B: track closing-branch exit order, post-exit PCs, and ordered
+    // confirmed exit-pass discriminating PCs using the complete wave-wide
+    // union_taken_edges. Leaving [header, max_source] via a transition not seen
+    // on a taken pass moves the header out of active pass_states into dormant
+    // pending_exits (doing zero work across intervening code or epilogues).
+    // A dormant header wakes back up only when execution rejoins a target PC
+    // via an observed taken-pass edge from its pre-detour origin `last_pc`
+    // (preserving both in-range and out-of-line detours while preventing
+    // epilogue calls to in-range helpers from reopening a completed pass).
+    // Otherwise pending_exits commits on header re-entry, a non-CONTEXT null
+    // gap, or wave end. Passes remaining active in pass_states at wave end are
+    // unfinished and never fabricate an exit.
     struct HeaderPassState {
       PcKey last_pc;
-      llvm::SmallDenseSet<PcKey, 16> pcs;
+      uint32_t step = 0;
+      llvm::SmallDenseMap<PcKey, uint32_t, 16> pcs;
     };
     struct PendingExit {
       PcKey last_pc;
-      llvm::SmallDenseSet<PcKey, 16> pcs;
+      uint32_t step = 0;
+      llvm::SmallDenseMap<PcKey, uint32_t, 16> pcs;
       llvm::SmallVector<BackEdge, 4> seen_exit;
     };
-    struct HeaderRange {
-      HeaderKey header;
-      uint64_t max_source;
-      uint64_t prefix_max_source;
-    };
-    llvm::DenseMap<uint64_t, llvm::SmallVector<HeaderRange, 4>>
-        shared_ranges_by_co;
-    for (const HeaderKey& h : shared_headers) {
-      shared_ranges_by_co[h.first].push_back(
-          {h, max_source_by_header.lookup(h), 0});
-    }
-    for (auto& [_, ranges] : shared_ranges_by_co) {
-      std::sort(ranges.begin(), ranges.end(),
-                [](const HeaderRange& a, const HeaderRange& b) {
-                  return a.header.second < b.header.second;
-                });
-      uint64_t running_max = 0;
-      for (auto& r : ranges) {
-        if (r.max_source > running_max) running_max = r.max_source;
-        r.prefix_max_source = running_max;
-      }
-    }
+    using ExitPassOrder = llvm::SmallVector<std::pair<PcKey, uint32_t>, 4>;
 
     llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 4>> seen_exit;
     llvm::DenseMap<HeaderKey, HeaderPassState> pass_states;
     llvm::DenseMap<HeaderKey, PendingExit> pending_exits;
-    llvm::DenseMap<HeaderKey, llvm::SmallDenseSet<PcKey, 16>> exit_pass_pcs;
+    llvm::DenseMap<HeaderKey, llvm::SmallVector<ExitPassOrder, 2>>
+        confirmed_exit_passes;
     llvm::DenseMap<BackEdge, llvm::SmallDenseSet<PcKey, 16>> post_exit_pcs;
     llvm::SmallVector<HeaderKey, 4> to_retire;
     auto flush_pending_exit = [&](const HeaderKey& header, PendingExit& pe) {
-      auto& exit_set = exit_pass_pcs[header];
-      for (const PcKey& pc : pe.pcs) exit_set.insert(pc);
+      const auto d_it = discriminating_taken_pcs.find(header);
+      if (d_it == discriminating_taken_pcs.end() || d_it->second.empty())
+        return;
+      ExitPassOrder order;
+      for (const auto& [pc, step] : pe.pcs) {
+        if (d_it->second.count(pc) != 0) order.push_back({pc, step});
+      }
+      if (!order.empty())
+        confirmed_exit_passes[header].push_back(std::move(order));
     };
     for (size_t i = 0; i < wave.instructions_size; i++) {
       const auto& inst = wave.instructions_array[i];
@@ -272,50 +280,27 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
         seen_exit.erase(inst_key);
         auto& ps = pass_states[inst_key];
         ps.last_pc = inst_key;
+        ps.step = 1;
         ps.pcs.clear();
-        ps.pcs.insert(inst_key);
+        ps.pcs[inst_key] = 1;
       }
 
       if (!pending_exits.empty()) {
-        auto wake_pending = [&](const HeaderKey& header,
-                                decltype(pending_exits)::iterator p_it) {
-          auto& ps = pass_states[header];
-          ps.pcs = std::move(p_it->second.pcs);
-          ps.last_pc = p_it->second.last_pc;
-          if (!p_it->second.seen_exit.empty())
-            seen_exit[header] = std::move(p_it->second.seen_exit);
-          pending_exits.erase(p_it);
-        };
-        if (auto r_it = shared_ranges_by_co.find(inst_key.first);
-            r_it != shared_ranges_by_co.end()) {
-          const auto& ranges = r_it->second;
-          auto ub =
-              std::lower_bound(ranges.begin(), ranges.end(), inst_key.second,
-                               [](const HeaderRange& r, uint64_t addr) {
-                                 return r.header.second < addr;
-                               });
-          while (ub != ranges.begin()) {
-            --ub;
-            if (ub->prefix_max_source < inst_key.second) break;
-            if (inst_key.second <= ub->max_source) {
-              if (auto p_it = pending_exits.find(ub->header);
-                  p_it != pending_exits.end()) {
-                wake_pending(ub->header, p_it);
-              }
-            }
-          }
-        }
-        if (!pending_exits.empty()) {
-          if (auto o_it = outside_taken_headers_by_pc.find(inst_key);
-              o_it != outside_taken_headers_by_pc.end()) {
-            for (const HeaderKey& header : o_it->second) {
-              auto p_it = pending_exits.find(header);
-              if (p_it == pending_exits.end()) continue;
-              const auto u_it = union_outside_edges.find(header);
-              if (u_it != union_outside_edges.end() &&
-                  u_it->second.count({p_it->second.last_pc, inst_key}) != 0) {
-                wake_pending(header, p_it);
-              }
+        if (auto t_it = taken_headers_by_target.find(inst_key);
+            t_it != taken_headers_by_target.end()) {
+          for (const HeaderKey& header : t_it->second) {
+            auto p_it = pending_exits.find(header);
+            if (p_it == pending_exits.end()) continue;
+            const auto u_it = union_taken_edges.find(header);
+            if (u_it != union_taken_edges.end() &&
+                u_it->second.count({p_it->second.last_pc, inst_key}) != 0) {
+              auto& ps = pass_states[header];
+              ps.pcs = std::move(p_it->second.pcs);
+              ps.last_pc = p_it->second.last_pc;
+              ps.step = p_it->second.step;
+              if (!p_it->second.seen_exit.empty())
+                seen_exit[header] = std::move(p_it->second.seen_exit);
+              pending_exits.erase(p_it);
             }
           }
         }
@@ -327,14 +312,15 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
         const bool in_any_edge = in_header_range(header, inst_key);
         bool in_taken_outside_edge = false;
         if (!in_any_edge) {
-          const auto u_it = union_outside_edges.find(header);
+          const auto u_it = union_taken_edges.find(header);
           in_taken_outside_edge =
-              u_it != union_outside_edges.end() &&
+              u_it != union_taken_edges.end() &&
               u_it->second.count({ps.last_pc, inst_key}) != 0;
         }
         if (!in_any_edge && !in_taken_outside_edge) {
           PendingExit& pe = pending_exits[header];
           pe.last_pc = ps.last_pc;
+          pe.step = ps.step;
           pe.pcs = std::move(ps.pcs);
           pe.seen_exit.clear();
           if (auto s_it = seen_exit.find(header); s_it != seen_exit.end()) {
@@ -344,7 +330,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
           to_retire.push_back(header);
           continue;
         }
-        ps.pcs.insert(inst_key);
+        ps.pcs[inst_key] = ++ps.step;
         ps.last_pc = inst_key;
         if (auto it = seen_exit.find(header); it != seen_exit.end()) {
           for (const auto& prev_edge : it->second)
@@ -376,14 +362,16 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
     for (auto& [header, pe] : pending_exits) flush_pending_exit(header, pe);
 
     // For unordered pairs sharing a header where direct closing-branch exit
-    // order (prev_edge -> edge.source_addr) observed neither direction:
+    // order (prev_edge -> edge.source_addr, closed transitively) observed
+    // neither direction:
     //  1. Direct post-exit transition into an exclusive PC of the other edge's
     //     taken passes (e.g. an inner closing branch falling through into an
     //     outer exit guard PC that belongs only to the outer loop).
     //  2. Confirmed loop-exit pass (a pass leaving all edges of this header
-    //     without taking a back-edge) containing a PC exclusive to one edge's
-    //     taken passes (identifies that edge as outer regardless of trip order
-    //     or whether the guard lies inside or beyond the back-edge range).
+    //     without taking a back-edge): compare each edge's last exclusive PC on
+    //     the pass, identifying the edge whose exclusive exit guard ran last
+    //     before exiting as outer even when an optional inner-body instruction
+    //     also executed earlier on the final pass.
     //  3. Asymmetric closing-branch fallthrough (one closing branch executed
     //     non-taken while the other never did).
     //  4. For partial waves cut off before any exit (where two unconditional
@@ -404,43 +392,72 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
       return false;
     };
 
+    auto close_transitively = [&](const llvm::SmallVector<BackEdge, 2>& edges) {
+      const size_t n = edges.size();
+      if (n < 3 || exits_into.size() < 2) return;
+      llvm::SmallVector<llvm::SmallVector<size_t, 2>, 8> adj(n);
+      size_t edge_count = 0;
+      for (size_t u = 0; u < n; ++u) {
+        for (size_t v = 0; v < n; ++v) {
+          if (u != v && exits_into.count({edges[u], edges[v]}) != 0) {
+            adj[u].push_back(v);
+            ++edge_count;
+          }
+        }
+      }
+      if (edge_count < 2) return;
+      llvm::SmallVector<uint8_t, 16> visited;
+      llvm::SmallVector<size_t, 8> worklist;
+      for (size_t src = 0; src < n; ++src) {
+        if (adj[src].empty()) continue;
+        visited.assign(n, 0);
+        visited[src] = 1;
+        worklist.clear();
+        for (size_t nxt : adj[src]) {
+          if (!visited[nxt]) {
+            visited[nxt] = 1;
+            worklist.push_back(nxt);
+          }
+        }
+        while (!worklist.empty()) {
+          size_t cur = worklist.pop_back_val();
+          for (size_t nxt : adj[cur]) {
+            if (!visited[nxt]) {
+              visited[nxt] = 1;
+              if (exits_into.count({edges[nxt], edges[src]}) == 0)
+                exits_into.insert({edges[src], edges[nxt]});
+              worklist.push_back(nxt);
+            }
+          }
+        }
+      }
+    };
+
     for (const HeaderKey& header : shared_headers) {
       const auto& edges = edges_by_header[header];
+      close_transitively(edges);
+
       bool any_post_exit = false;
       bool any_non_taken = false;
       for (const auto& edge : edges) {
         if (post_exit_pcs.count(edge) != 0) any_post_exit = true;
         if (non_taken_counts.lookup(edge) > 0) any_non_taken = true;
       }
-      // Only exit-pass PCs present in some (but not all) edges' taken_pass_pcs
-      // can distinguish an exclusive exit guard between two edges.
-      llvm::SmallDenseSet<PcKey, 16> discriminating_exit_pcs;
-      if (const auto exit_it = exit_pass_pcs.find(header);
-          exit_it != exit_pass_pcs.end()) {
-        for (const PcKey& pc : exit_it->second) {
-          size_t count = 0;
-          for (const auto& edge : edges) {
-            const auto it_e = taken_pass_pcs.find(edge);
-            if (it_e != taken_pass_pcs.end() && it_e->second.count(pc) != 0)
-              ++count;
-          }
-          if (count > 0 && count < edges.size())
-            discriminating_exit_pcs.insert(pc);
-        }
-      }
-      if (!any_post_exit && discriminating_exit_pcs.empty() && !any_non_taken)
-        continue;
+      const auto passes_it = confirmed_exit_passes.find(header);
+      const bool has_exit_passes = passes_it != confirmed_exit_passes.end() &&
+                                   !passes_it->second.empty();
+      if (!any_post_exit && !has_exit_passes && !any_non_taken) continue;
 
-      for (size_t a = 0; a < edges.size(); ++a) {
-        for (size_t b = a + 1; b < edges.size(); ++b) {
-          const BackEdge& ea = edges[a];
-          const BackEdge& eb = edges[b];
-          if (exits_into.count({ea, eb}) != 0 ||
-              exits_into.count({eb, ea}) != 0)
-            continue;
-
-          // Tier 1b: post-exit PCs after ea/eb non-taken into exclusive PC.
-          if (any_post_exit) {
+      // Tier 1b: post-exit PCs after ea/eb non-taken into exclusive PC.
+      if (any_post_exit) {
+        bool added_1b = false;
+        for (size_t a = 0; a < edges.size(); ++a) {
+          for (size_t b = a + 1; b < edges.size(); ++b) {
+            const BackEdge& ea = edges[a];
+            const BackEdge& eb = edges[b];
+            if (exits_into.count({ea, eb}) != 0 ||
+                exits_into.count({eb, ea}) != 0)
+              continue;
             const auto post_a = post_exit_pcs.find(ea);
             const auto post_b = post_exit_pcs.find(eb);
             const bool a_exits_to_b = post_a != post_exit_pcs.end() &&
@@ -449,40 +466,78 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
                                       has_exclusive_pc(post_b->second, ea, eb);
             if (a_exits_to_b && !b_exits_to_a) {
               exits_into.insert({ea, eb});
-              continue;
-            }
-            if (b_exits_to_a && !a_exits_to_b) {
+              added_1b = true;
+            } else if (b_exits_to_a && !a_exits_to_b) {
               exits_into.insert({eb, ea});
-              continue;
+              added_1b = true;
             }
-          }
-
-          // Tier 2a: confirmed exit-pass exclusive PC.
-          if (!discriminating_exit_pcs.empty()) {
-            const bool b_only_on_exit =
-                has_exclusive_pc(discriminating_exit_pcs, eb, ea);
-            const bool a_only_on_exit =
-                has_exclusive_pc(discriminating_exit_pcs, ea, eb);
-            if (b_only_on_exit && !a_only_on_exit) {
-              exits_into.insert({ea, eb});
-              continue;
-            }
-            if (a_only_on_exit && !b_only_on_exit) {
-              exits_into.insert({eb, ea});
-              continue;
-            }
-          }
-
-          // Tier 2b: asymmetric closing-branch non-taken.
-          if (any_non_taken) {
-            const uint64_t nta = non_taken_counts.lookup(ea);
-            const uint64_t ntb = non_taken_counts.lookup(eb);
-            if (nta == 0 && ntb > 0)
-              exits_into.insert({ea, eb});
-            else if (ntb == 0 && nta > 0)
-              exits_into.insert({eb, ea});
           }
         }
+        if (added_1b) close_transitively(edges);
+      }
+
+      // Tier 2a: confirmed exit-pass last exclusive PC.
+      if (has_exit_passes) {
+        bool added_2a = false;
+        for (size_t a = 0; a < edges.size(); ++a) {
+          for (size_t b = a + 1; b < edges.size(); ++b) {
+            const BackEdge& ea = edges[a];
+            const BackEdge& eb = edges[b];
+            if (exits_into.count({ea, eb}) != 0 ||
+                exits_into.count({eb, ea}) != 0)
+              continue;
+            const auto it_a = taken_pass_pcs.find(ea);
+            const auto it_b = taken_pass_pcs.find(eb);
+            bool a_before_b = false;
+            bool b_before_a = false;
+            for (const auto& pass : passes_it->second) {
+              uint32_t last_a = 0;
+              uint32_t last_b = 0;
+              for (const auto& [pc, step] : pass) {
+                const bool in_a =
+                    it_a != taken_pass_pcs.end() && it_a->second.count(pc) != 0;
+                const bool in_b =
+                    it_b != taken_pass_pcs.end() && it_b->second.count(pc) != 0;
+                if (in_a && !in_b && step > last_a) last_a = step;
+                if (in_b && !in_a && step > last_b) last_b = step;
+              }
+              if (last_b > last_a) a_before_b = true;
+              if (last_a > last_b) b_before_a = true;
+            }
+            if (a_before_b && !b_before_a) {
+              exits_into.insert({ea, eb});
+              added_2a = true;
+            } else if (b_before_a && !a_before_b) {
+              exits_into.insert({eb, ea});
+              added_2a = true;
+            }
+          }
+        }
+        if (added_2a) close_transitively(edges);
+      }
+
+      // Tier 2b: asymmetric closing-branch non-taken.
+      if (any_non_taken) {
+        bool added_2b = false;
+        for (size_t a = 0; a < edges.size(); ++a) {
+          for (size_t b = a + 1; b < edges.size(); ++b) {
+            const BackEdge& ea = edges[a];
+            const BackEdge& eb = edges[b];
+            if (exits_into.count({ea, eb}) != 0 ||
+                exits_into.count({eb, ea}) != 0)
+              continue;
+            const uint64_t nta = non_taken_counts.lookup(ea);
+            const uint64_t ntb = non_taken_counts.lookup(eb);
+            if (nta == 0 && ntb > 0) {
+              exits_into.insert({ea, eb});
+              added_2b = true;
+            } else if (ntb == 0 && nta > 0) {
+              exits_into.insert({eb, ea});
+              added_2b = true;
+            }
+          }
+        }
+        if (added_2b) close_transitively(edges);
       }
     }
   }

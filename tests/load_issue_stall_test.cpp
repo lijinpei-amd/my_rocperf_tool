@@ -2397,10 +2397,11 @@ TEST_F(
     return res;
   };
 
-  // 1. Explicit pc_info pointing at `s_cbranch_join s0` (0x10: valid LLVM
-  //    instruction that fails PCTranslator::getjump_loc) and explicit pc_info
-  //    pointing past .text (0x18) BOTH fail even though Stitcher recovers all
-  //    3 wave records at 0x08/0x0c; valid control (0x08) succeeds.
+  // 1. Explicit pc_info pointing at `s_cbranch_join s0` (0x10: valid gfx942
+  //    register branch) succeeds when falling through on a NEXT record
+  //    (reporting 0x10 and 0x14), fails when taken on a JUMP record (where its
+  //    register-derived target cannot be parsed), and explicit pc_info past
+  //    .text (0x18) fails even though Stitcher recovers all 3 wave records.
   {
     auto ok =
         run_native("gfx942_explicit_reg_branch", 9, [](WaveDataInternal& w) {
@@ -2416,23 +2417,57 @@ TEST_F(
               std::string::npos)
         << ok.err;
 
-    for (uint64_t bad_pc : {uint64_t{0x10}, uint64_t{0x18}}) {
-      SCOPED_TRACE(bad_pc);
-      auto bad = run_native(
-          "gfx942_explicit_reg_branch", 9,
-          [bad_pc](WaveDataInternal& w) {
-            w.pc_infos.clear();
-            w.pc_infos.emplace_back(0, pcinfo_t{0x04, 1});
-            w.pc_infos.emplace_back(1, pcinfo_t{bad_pc, 1});
-            w.instructions.emplace_back(0, WaveInstCategory::JUMP, 4, 0);
-            w.instructions.emplace_back(4, WaveInstCategory::NEXT, 4, 0);
-            w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
-          },
-          ReportKind::None);
-      EXPECT_EQ(bad.exit_code, 1) << bad.err;
-      EXPECT_NE(bad.err.find("code object decode failed:"), std::string::npos)
-          << bad.err;
-    }
+    // Valid register branch `s_cbranch_join s0` at 0x10 falling through on NEXT
+    // succeeds and attributes both 0x10 and 0x14 (s_endpgm).
+    auto ok_reg_next =
+        run_native("gfx942_explicit_reg_branch", 9, [](WaveDataInternal& w) {
+          w.pc_infos.clear();
+          w.pc_infos.emplace_back(0, pcinfo_t{0x04, 1});
+          w.pc_infos.emplace_back(1, pcinfo_t{0x10, 1});
+          w.instructions.emplace_back(0, WaveInstCategory::JUMP, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::NEXT, 4, 0);
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+        });
+    EXPECT_EQ(ok_reg_next.exit_code, 0) << ok_reg_next.err;
+    EXPECT_NE(ok_reg_next.out.find(
+                  "\"addr\":\"0x10\",\"inst\":\"s_cbranch_join s0\""),
+              std::string::npos)
+        << ok_reg_next.out;
+    EXPECT_NE(ok_reg_next.out.find("\"addr\":\"0x14\",\"inst\":\"s_endpgm\""),
+              std::string::npos)
+        << ok_reg_next.out;
+
+    // Taking `s_cbranch_join s0` on a JUMP record still fails cleanly because
+    // PCTranslator::jump() cannot parse the register operand.
+    auto bad_reg_jump = run_native(
+        "gfx942_explicit_reg_branch", 9,
+        [](WaveDataInternal& w) {
+          w.pc_infos.clear();
+          w.pc_infos.emplace_back(0, pcinfo_t{0x10, 1});
+          w.instructions.emplace_back(0, WaveInstCategory::JUMP, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
+        },
+        ReportKind::None);
+    EXPECT_EQ(bad_reg_jump.exit_code, 1) << bad_reg_jump.err;
+    EXPECT_NE(bad_reg_jump.err.find("s_cbranch_join s0"), std::string::npos)
+        << bad_reg_jump.err;
+
+    // Out-of-range explicit PC (0x18) still fails across all report modes even
+    // when wrong recovery attributes every record.
+    auto bad_oob = run_native(
+        "gfx942_explicit_reg_branch", 9,
+        [](WaveDataInternal& w) {
+          w.pc_infos.clear();
+          w.pc_infos.emplace_back(0, pcinfo_t{0x04, 1});
+          w.pc_infos.emplace_back(1, pcinfo_t{0x18, 1});
+          w.instructions.emplace_back(0, WaveInstCategory::JUMP, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::NEXT, 4, 0);
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+        },
+        ReportKind::None);
+    EXPECT_EQ(bad_oob.exit_code, 1) << bad_oob.err;
+    EXPECT_NE(bad_oob.err.find("code object decode failed:"), std::string::npos)
+        << bad_oob.err;
   }
 
   // 2. Explicit gfx9 s_barrier at 0x0:
@@ -2820,6 +2855,104 @@ TEST_F(
                   "vaddr 0x3000 is outside every .text section"),
               std::string::npos)
         << late_oob_after_mismatch.err;
+  }
+
+  // 8. Gfx12 explicit PC landing on excluded s_barrier_wait routes through the
+  //    barrier-wait exclusion matcher so v_nop (0xc) is preserved alongside the
+  //    inserted 7-cycle s_barrier_wait (0x8).
+  {
+    for (int mode : {0, 1, 2}) {
+      SCOPED_TRACE(mode);
+      auto bw = run_native("gfx1200_barwait", 12, [mode](WaveDataInternal& w) {
+        w.exclude_barrier_wait = true;
+        w.bIsComplete = true;
+        if (mode == 0) {
+          w.pc_infos = {{0, {0x04u, 1}}};
+          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+        } else if (mode == 1) {
+          w.pc_infos = {{0, {0x00u, 1}}, {1, {0x08u, 1}}};
+          w.instructions.emplace_back(4, WaveInstCategory::SALU, 1, 0);
+        } else {
+          w.pc_infos = {{1, {0x08u, 1}}};
+          w.instructions.emplace_back(4, WaveInstCategory::SALU, 1, 0);
+        }
+        w.instructions.emplace_back(12, WaveInstCategory::VALU, 1, 0);
+        w.instructions.emplace_back(13, WaveInstCategory::IMMED, 3, 0);
+      });
+      EXPECT_EQ(bw.exit_code, 0) << bw.err;
+      EXPECT_NE(bw.out.find("\"addr\":\"0x8\",\"inst\":\"s_barrier_wait "
+                            "0xffff\",\"n\":1,\"exec_waves\":1,\"dur\":7"),
+                std::string::npos)
+          << bw.out;
+      EXPECT_NE(bw.out.find("\"addr\":\"0xc\",\"inst\":\"v_nop\""),
+                std::string::npos)
+          << bw.out;
+      EXPECT_NE(bw.out.find("\"addr\":\"0x10\",\"inst\":\"s_endpgm\""),
+                std::string::npos)
+          << bw.out;
+    }
+  }
+
+  // 9. Gfx9 record swap must not swap across an explicitly anchored next record
+  //    (keeping the 12-cycle VALU at 0x18 and 4-cycle SALU at 0x10).
+  {
+    auto swap = run_native("gfx942_swap_anchor", 9, [](WaveDataInternal& w) {
+      w.bIsComplete = true;
+      w.pc_infos = {{0, {0x00u, 1}}, {2, {0x08u, 1}}, {4, {0x18u, 1}}};
+      w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 4);
+      w.instructions.emplace_back(8, WaveInstCategory::SALU, 4, 0);
+      w.instructions.emplace_back(12, WaveInstCategory::IMMED, 8, 8);
+      w.instructions.emplace_back(28, WaveInstCategory::SALU, 4, 0);
+      w.instructions.emplace_back(36, WaveInstCategory::VALU, 12, 0);
+    });
+    EXPECT_EQ(swap.exit_code, 0) << swap.err;
+    EXPECT_NE(swap.out.find("\"addr\":\"0x10\",\"inst\":\"s_setpc_b64 "
+                            "s[0:1]\",\"n\":1,\"exec_waves\":1,\"dur\":4"),
+              std::string::npos)
+        << swap.out;
+    EXPECT_NE(swap.out.find("\"addr\":\"0x18\",\"inst\":\"v_nop\",\"n\":1,"
+                            "\"exec_waves\":1,\"dur\":12"),
+              std::string::npos)
+        << swap.out;
+  }
+
+  // 10. Resuming at an explicit PC after a gap resets skipped_immed so an
+  //     earlier IMMED before an indirect jump does not falsely match a post-gap
+  //     VALU token as s_waitcnt.
+  {
+    auto reset_immed =
+        run_native("gfx1030_wait_gap", 10, [](WaveDataInternal& w) {
+          w.bIsComplete = true;
+          w.pc_infos = {{0, {0x00u, 1}}, {3, {0x0cu, 1}}};
+          w.instructions.emplace_back(1, WaveInstCategory::SALU, 1, 0);
+          w.instructions.emplace_back(2, WaveInstCategory::IMMED, 3, 2);
+          w.instructions.emplace_back(5, WaveInstCategory::SALU, 1, 0);
+          w.instructions.emplace_back(7, WaveInstCategory::SALU, 1, 0);
+          w.instructions.emplace_back(9, WaveInstCategory::VALU, 1, 0);
+          w.instructions.emplace_back(10, WaveInstCategory::IMMED, 4, 0);
+        });
+    EXPECT_EQ(reset_immed.exit_code, 0) << reset_immed.err;
+    EXPECT_EQ(reset_immed.out.find("s_waitcnt vmcnt(0)"), std::string::npos)
+        << reset_immed.out;
+  }
+
+  // 11. An unfinished WAVE_NOT_FINISHED placeholder with an explicit PC must
+  //     stop stitching without attributing a 0-duration decoded instruction.
+  {
+    auto sentinel = run_native("gfx942_two_texts", 9, [](WaveDataInternal& w) {
+      w.bIsComplete = false;
+      w.pc_infos = {{1, {0x1004u, 1}}};
+      w.instructions.emplace_back(0, WaveInstCategory::SALU, 4, 0);
+      w.instructions.emplace_back(16, WaveInstCategory::WAVE_NOT_FINISHED, 0,
+                                  0);
+    });
+    EXPECT_EQ(sentinel.exit_code, 0) << sentinel.err;
+    EXPECT_NE(
+        sentinel.err.find("[summary] 1 trace(s), 1 waves, 0 instructions"),
+        std::string::npos)
+        << sentinel.err;
+    EXPECT_EQ(sentinel.out.find("s_mov_b32"), std::string::npos)
+        << sentinel.out;
   }
 }
 

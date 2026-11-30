@@ -30,14 +30,18 @@ set(TTD_ALL_VERSIONS ON)
 list(APPEND CMAKE_MODULE_PATH "${TTD_PROJECT_SOURCE_DIR}/cmake")
 add_subdirectory(rocm-systems/projects/rocprof-trace-decoder/source rocprof-trace-decoder EXCLUDE_FROM_ALL)
 
-# Apply our tracked, SHA-256-verified provenance patch to a build-tree copy of
-# stitch/stitch.cpp so the pinned rocm-systems submodule stays unmodified.
-# Placing the generated file at <binary-dir>/rocprof-trace-decoder/stitch/stitch.cpp
-# preserves the stitch/stitch.cpp.o object path inside rocprof-trace-decoder-objects.
+# Apply our tracked, SHA-256-verified provenance patches to build-tree copies of
+# stitch/stitch.cpp and stitch/pctranslator.cpp so the pinned rocm-systems
+# submodule stays unmodified. Placing generated files under
+# <binary-dir>/rocprof-trace-decoder/stitch/ preserves their object paths inside
+# rocprof-trace-decoder-objects.
 set(_ttd_orig_stitch "${TTD_PROJECT_SOURCE_DIR}/source/stitch/stitch.cpp")
 set(_ttd_patched_stitch "${CMAKE_CURRENT_BINARY_DIR}/rocprof-trace-decoder/stitch/stitch.cpp")
+set(_ttd_orig_pctranslator "${TTD_PROJECT_SOURCE_DIR}/source/stitch/pctranslator.cpp")
+set(_ttd_patched_pctranslator "${CMAKE_CURRENT_BINARY_DIR}/rocprof-trace-decoder/stitch/pctranslator.cpp")
 include("${CMAKE_CURRENT_SOURCE_DIR}/patches/apply_stitch_provenance.cmake")
 apply_rocprof_stitch_provenance("${_ttd_orig_stitch}" "${_ttd_patched_stitch}")
+apply_rocprof_pctranslator_patch("${_ttd_orig_pctranslator}" "${_ttd_patched_pctranslator}")
 get_target_property(_ttd_sources rocprof-trace-decoder-objects SOURCES)
 list(FIND _ttd_sources "${_ttd_orig_stitch}" _ttd_stitch_idx)
 if(_ttd_stitch_idx EQUAL -1)
@@ -45,6 +49,12 @@ if(_ttd_stitch_idx EQUAL -1)
 endif()
 list(REMOVE_AT _ttd_sources ${_ttd_stitch_idx})
 list(INSERT _ttd_sources ${_ttd_stitch_idx} "${_ttd_patched_stitch}")
+list(FIND _ttd_sources "${_ttd_orig_pctranslator}" _ttd_pctrans_idx)
+if(_ttd_pctrans_idx EQUAL -1)
+  message(FATAL_ERROR "Expected ${_ttd_orig_pctranslator} in rocprof-trace-decoder-objects SOURCES")
+endif()
+list(REMOVE_AT _ttd_sources ${_ttd_pctrans_idx})
+list(INSERT _ttd_sources ${_ttd_pctrans_idx} "${_ttd_patched_pctranslator}")
 set_target_properties(rocprof-trace-decoder-objects PROPERTIES SOURCES "${_ttd_sources}")
 target_include_directories(rocprof-trace-decoder-objects PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/patches")

@@ -5,6 +5,8 @@
 
 set(_ROCPROF_STITCH_EXPECTED_SHA256
     "275ae4264facbb1060dabd78f5e216dd7abd680676963fb38c08b20ae29a5dcb")
+set(_ROCPROF_PCTRANSLATOR_EXPECTED_SHA256
+    "3c55214f9e487006086ef430634dd510f4e4c20291de2def182eba35e91261fe")
 
 function(_apply_unique_replace content_var old_text new_text label)
   set(_content "${${content_var}}")
@@ -188,6 +190,17 @@ inline bool is_skipped_category(InstCategory cat)
 
     barrier_list_t barrier_gap{};
 
+    auto has_any_explicit_pc = [&](int idx) -> bool
+    {
+        if (bValid(insts.at(idx).pc)) return true;
+        for (size_t k = pc_info_index; k < wave.pc_infos.size(); ++k)
+        {
+            if (wave.pc_infos.at(k).first > idx) break;
+            if (wave.pc_infos.at(k).first == idx) return true;
+        }
+        return false;
+    };
+
     auto pair_gfx9_barrier_second_token = [&](const Instruction& first, int next_idx, pcinfo_t barrier_pc) -> bool
     {
         if (first.category != WaveInstCategory::MSG) return false;
@@ -223,6 +236,7 @@ inline bool is_skipped_category(InstCategory cat)
         if (pc_info_index >= wave.pc_infos.size()) return false;
         auto next_inst = wave.pc_infos.at(pc_info_index).first;
         if (next_inst >= static_cast<int>(insts.size())) return false;
+        skipped_immed = 0;
         skipped_stitchs += next_inst - inst_index;
         inst_index = next_inst;
         line = nullptr;
@@ -258,6 +272,11 @@ inline bool is_skipped_category(InstCategory cat)
     {
     while (inst_index < insts.size() && num_failed_stitches < MAX_FAILED_STTICHES)
     {
+        if (insts.at(inst_index).category == WaveInstCategory::WAVE_NOT_FINISHED)
+        {
+            wave_not_finished = true;
+            break;
+        }
         while (pc_info_index < wave.pc_infos.size() && wave.pc_infos.at(pc_info_index).first <= inst_index)
         {
             if (wave.pc_infos.at(pc_info_index).first == inst_index)
@@ -274,6 +293,7 @@ inline bool is_skipped_category(InstCategory cat)
                     if (pc_info_index + 1 < wave.pc_infos.size())
                     {
                         auto next_inst = wave.pc_infos.at(pc_info_index + 1).first;
+                        if (next_inst > inst_index) skipped_immed = 0;
                         skipped_stitchs += next_inst - inst_index;
                         inst_index = next_inst;
                         if (inst_index >= insts.size())
@@ -302,6 +322,7 @@ inline bool is_skipped_category(InstCategory cat)
                     if (pc_info_index + 1 < wave.pc_infos.size())
                     {
                         auto next_inst = wave.pc_infos.at(pc_info_index + 1).first;
+                        if (next_inst > inst_index) skipped_immed = 0;
                         skipped_stitchs += next_inst - inst_index;
                         inst_index = next_inst;
                         if (inst_index >= insts.size())
@@ -314,6 +335,12 @@ inline bool is_skipped_category(InstCategory cat)
                 }
             }
             pc_info_index++;
+        }
+
+        if (insts.at(inst_index).category == WaveInstCategory::WAVE_NOT_FINISHED)
+        {
+            wave_not_finished = true;
+            break;
         }
 
         Instruction& inst = insts.at(inst_index);
@@ -352,6 +379,20 @@ inline bool is_skipped_category(InstCategory cat)
                             }
                         }
 
+                        if (line && gfxip == 12 && wave.exclude_barrier_wait &&
+                            (line->cat == InstCategory::BARRIER_WAIT_EXCLUDED ||
+                             (!line->parsed && line->cat == InstCategory::IMMED &&
+                              line->line.find(\"s_barrier_wait\") == 0)))
+                        {
+                            // Route an explicit PC landing on an excluded gfx12
+                            // s_barrier_wait through the sequential barrier-wait
+                            // lookahead so the following token is not consumed.
+                            inst.pc = pcinfo_t{0, 0};
+                            next = std::move(line);
+                            inst_index--;
+                            continue;
+                        }
+
                         // Edge case: First instruction is s_barrier
                         if (gfxip == 9 && line->cat == InstCategory::GFX9_BARRIER &&
                             pair_gfx9_barrier_second_token(inst, inst_index, inst.pc))
@@ -367,7 +408,7 @@ inline bool is_skipped_category(InstCategory cat)
                             }
                             catch (...)
                             {
-                                notify_stitch_required_failure(line->to_line);
+                                notify_stitch_required_failure(bValid(line->to_line) ? line->to_line : line->addr);
                                 throw;
                             }
                         }
@@ -442,7 +483,7 @@ inline bool is_skipped_category(InstCategory cat)
             }
             catch (...)
             {
-                notify_stitch_required_failure(line->to_line);
+                notify_stitch_required_failure(bValid(line->to_line) ? line->to_line : line->addr);
                 throw;
             }
         }")
@@ -489,6 +530,7 @@ inline bool is_skipped_category(InstCategory cat)
                 next = line;
             }")
   set(_new_4 "            if (gfxip == 9 && next && insts.size() > inst_index + 1 &&
+                !has_any_explicit_pc(inst_index + 1) &&
                 insts.at(inst_index + 1).category == line->cat &&
                 inst.category == next->cat)
             {
@@ -541,6 +583,57 @@ inline bool is_skipped_category(InstCategory cat)
   set(_new_6 "    notify_stitch_wave_begin();
     auto stitch_rate = stitchWave(wave);")
   _apply_unique_replace(_src "${_old_6}" "${_new_6}" "stitch-wave-begin")
+
+  get_filename_component(_out_dir "${out_path}" DIRECTORY)
+  file(MAKE_DIRECTORY "${_out_dir}")
+  set(_need_write TRUE)
+  if(EXISTS "${out_path}")
+    file(READ "${out_path}" _existing)
+    if(_existing STREQUAL "${_src}")
+      set(_need_write FALSE)
+    endif()
+  endif()
+  if(_need_write)
+    file(WRITE "${out_path}" "${_src}")
+  endif()
+endfunction()
+
+function(apply_rocprof_pctranslator_patch orig_path out_path)
+  if(NOT EXISTS "${orig_path}")
+    message(FATAL_ERROR "Pinned pctranslator.cpp not found: ${orig_path}")
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${orig_path}")
+
+  file(SHA256 "${orig_path}" _actual_sha256)
+  if(NOT _actual_sha256 STREQUAL "${_ROCPROF_PCTRANSLATOR_EXPECTED_SHA256}")
+    message(FATAL_ERROR
+      "Pinned ${orig_path} SHA-256 mismatch:\n"
+      "  expected: ${_ROCPROF_PCTRANSLATOR_EXPECTED_SHA256}\n"
+      "  actual:   ${_actual_sha256}\n"
+      "Review and update 3rd_party/patches/apply_stitch_provenance.cmake before building.")
+  endif()
+
+  file(READ "${orig_path}" _src)
+
+  # Rewrite relative #include "stitch.hpp" to "stitch/stitch.hpp" for the
+  # build-tree copy and defer branch-target parsing failures (such as
+  # register-derived branches like `s_cbranch_join s0`) until jump() is
+  # actually called on a taken JUMP, so non-taken NEXT fall-throughs succeed.
+  set(_old_pc_inc "#include \"stitch.hpp\"")
+  set(_new_pc_inc "#include \"stitch/stitch.hpp\"")
+  _apply_unique_replace(_src "${_old_pc_inc}" "${_new_pc_inc}" "pctranslator-stitch-include")
+
+  set(_old_pc "    if (newline.cat == InstCategory::BRANCH) newline.to_line = getjump_loc(newline);")
+  set(_new_pc "    if (newline.cat == InstCategory::BRANCH)
+    {
+        try
+        {
+            newline.to_line = getjump_loc(newline);
+        }
+        catch (...)
+        {}
+    }")
+  _apply_unique_replace(_src "${_old_pc}" "${_new_pc}" "pctranslator-defer-branch-target")
 
   get_filename_component(_out_dir "${out_path}" DIRECTORY)
   file(MAKE_DIRECTORY "${_out_dir}")

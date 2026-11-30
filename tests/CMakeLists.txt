@@ -39,10 +39,13 @@ add_test_code_object(gfx950 gfx950)
 add_test_code_object(gfx1200 gfx1200)
 add_test_code_object(gfx1200_skip_chain gfx1200)
 add_test_code_object(gfx1200_skip_chain_endpgm gfx1200)
+add_test_code_object(gfx1200_barwait gfx1200)
+add_test_code_object(gfx1030_wait_gap gfx1030)
 add_test_code_object(gfx942_explicit_reg_branch gfx942)
 add_test_code_object(gfx942_barrier_only gfx942)
 add_test_code_object(gfx942_barrier_valu gfx942)
 add_test_code_object(gfx942_swap_end gfx942)
+add_test_code_object(gfx942_swap_anchor gfx942)
 add_test_code_object(gfx942_branch_end gfx942)
 # The address changes match section names as assembled, before the rename.
 add_test_code_object(gfx942_two_texts gfx942
