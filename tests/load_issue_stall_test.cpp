@@ -1715,6 +1715,27 @@ TEST_F(LoadIssueStallTest,
           trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
                    userdata);
         }
+        // Wave 3: mismatch-recovery lookahead past unexecuted s_endpgm
+        // (0x0c -> 0x10 OOB) while trying to match a trailing unattributed
+        // SALU {0, 0} record after an earlier attributed PC (0x00, next 0x04),
+        // as in partial gfx1201 navi4_barriernop traces.
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        {
+          rocprofiler_thread_trace_decoder_inst_t insts[2]{};
+          insts[0].category = kValu;
+          insts[0].duration = 4;
+          insts[0].pc = pc(kAddrVNop);
+          insts[1].category = kSalu;
+          insts[1].duration = 4;
+          insts[1].pc = {0, 0};
+          rocprofiler_thread_trace_decoder_wave_t w{};
+          w.instructions_size = 2;
+          w.instructions_array = insts;
+          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
+                   userdata);
+        }
         return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
       };
       int rc = run_cli(lookahead_dir.string(), cfg, wopts, opts);
@@ -1725,7 +1746,7 @@ TEST_F(LoadIssueStallTest,
                        ROCPROFILER_THREAD_TRACE_DECODER_INFO_WAVE_INCOMPLETE)),
           std::string::npos)
           << err;
-      EXPECT_NE(err.find("[summary] 1 trace(s), 3 waves, 3 instructions"),
+      EXPECT_NE(err.find("[summary] 1 trace(s), 4 waves, 4 instructions"),
                 std::string::npos)
           << err;
       EXPECT_EQ(err.find("error:"), std::string::npos) << err;

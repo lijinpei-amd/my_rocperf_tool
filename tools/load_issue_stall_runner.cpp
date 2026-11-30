@@ -7,6 +7,7 @@
 #include "my_rocperf_tool/loop_profile.h"
 #include "my_rocperf_tool/loop_report.h"
 #include "my_rocperf_tool/report_document.h"
+#include "my_rocperf_tool/trace_pc.h"
 #include "my_rocperf_tool/wave_analysis.h"
 
 #include "trace_decoder_api.h"
@@ -14,6 +15,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
 
@@ -98,18 +100,26 @@ struct trace_decoder_context {
   std::optional<std::string>& code_object_decode_error;
   // Failed ISA lookups (out-of-range PC or failed decode of an adjacent
   // section) observed while stitching the current wave, cleared on each
-  // RECORD_WAVE batch. Benign speculative lookahead past an attributed
-  // instruction (e.g. final s_endpgm probing past .text or into an adjacent
-  // unexecuted .text section) is matched per instruction against wave records;
-  // lookups not explained as benign lookahead (or remaining unconsumed when
-  // parse_data returns) become code_object_decode_error.
+  // RECORD_WAVE batch. A failed lookup is promoted to code_object_decode_error
+  // if it is not a known sequential fall-through of a decoded instruction
+  // (e.g. a pc_info or taken branch target), if an attributed instruction in
+  // the wave fell through directly into it (modulo decoder SKIP instructions)
+  // before an unattributed record, if the wave has zero attributed records
+  // with unattributed records, or if it remains unconsumed when parse_data
+  // returns.
   struct FailedIsaLookup {
     rocprofiler_thread_trace_decoder_pc_t pc;
     std::string error;
-    uint64_t count = 0;
-    uint64_t benign_count = 0;
+    bool matched_unattributed_fallthrough = false;
   };
   std::vector<FailedIsaLookup> wave_failed_isa_lookups;
+  // PCs known to be the immediate sequential fall-through (pc + size) of a
+  // successfully decoded instruction cached by the decoder in this trace.
+  llvm::DenseSet<rocprofiler_thread_trace_decoder_pc_t> known_fallthrough_pcs;
+  // Decoder SKIP instructions (not emitted as wave records) -> their next PC.
+  llvm::DenseMap<rocprofiler_thread_trace_decoder_pc_t,
+                 rocprofiler_thread_trace_decoder_pc_t>
+      known_skip_next;
   // Distinct non-NONE decoder INFO notifications in first-seen order.
   std::vector<rocprofiler_thread_trace_decoder_info_t> decoder_infos;
 
@@ -148,6 +158,14 @@ uint64_t att_decoder_se_data_callback(uint8_t** buffer, uint64_t* buffer_size,
   return data_size;
 }
 
+bool is_decoder_skip_instruction(std::string_view inst_text) {
+  return inst_text.rfind("s_wait_dep", 0) == 0 ||
+         inst_text.rfind("s_wait_alu", 0) == 0 ||
+         inst_text.rfind("buffer_nop", 0) == 0 ||
+         inst_text.rfind("s_set_vgpr", 0) == 0 ||
+         inst_text.rfind("s_delay", 0) == 0;
+}
+
 void record_wave_isa_failure(trace_decoder_context& ctx,
                              rocprofiler_thread_trace_decoder_pc_t pc,
                              llvm::Error err) {
@@ -159,12 +177,11 @@ void record_wave_isa_failure(trace_decoder_context& ctx,
                    });
   if (it != ctx.wave_failed_isa_lookups.end()) {
     llvm::consumeError(std::move(err));
-    it->count++;
     return;
   }
   ctx.wave_failed_isa_lookups.push_back({pc, llvm::toString(std::move(err)),
-                                         /*count=*/1,
-                                         /*benign_count=*/0});
+                                         /*matched_unattributed_fallthrough=*/
+                                         false});
 }
 
 rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
@@ -210,8 +227,12 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
   }
   *isa_size = *text_size;
   *isa_memory_size = *inst_size;
-  if (triggers_decoder_classifier_init(
-          std::string_view(isa_instruction, *text_size))) {
+  const std::string_view text_view(isa_instruction, *text_size);
+  const rocprofiler_thread_trace_decoder_pc_t next_pc{pc.address + *inst_size,
+                                                      pc.code_object_id};
+  ctx.known_fallthrough_pcs.insert(next_pc);
+  if (is_decoder_skip_instruction(text_view)) ctx.known_skip_next[pc] = next_pc;
+  if (triggers_decoder_classifier_init(text_view)) {
     ctx.classifier_initialized = true;
   }
   return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
@@ -242,11 +263,13 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
       uint64_t last_co_id = 0;
       const ObjectFileInfo* last_obj = nullptr;
       const bool check_isa_failures = !ctx.wave_failed_isa_lookups.empty();
-      bool has_unattributed_inst = false;
+      bool any_unattributed_only_wave = false;
       for (size_t wave_n = 0; wave_n < trace_size; wave_n++) {
         const auto& wave = waves[wave_n];
-        std::optional<size_t> pending_lookup_idx;
-        std::optional<rocprofiler_thread_trace_decoder_pc_t> prev_msg_pc;
+        uint64_t wave_attributed_count = 0;
+        bool wave_has_unattributed_inst = false;
+        std::optional<rocprofiler_thread_trace_decoder_pc_t>
+            prev_attrib_next_pc;
         for (uint64_t j = 0; j < wave.instructions_size; ++j) {
           const auto& inst = wave.instructions_array[j];
           const auto& pc = inst.pc;
@@ -257,15 +280,29 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
             }
             // CONTEXT (CWSR/trap) and internal sentinel categories >= INST_LAST
             // (such as WAVE_NOT_FINISHED) are never attributed by the stitcher,
-            // so they neither indicate failed attribution nor invalidate a
-            // preceding instruction's speculative lookahead.
+            // so they neither indicate failed attribution nor break fall-
+            // through tracking from the preceding attributed instruction.
             if (inst.category !=
                     ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT &&
                 inst.category < ROCPROFILER_THREAD_TRACE_DECODER_INST_LAST) {
-              has_unattributed_inst = true;
-              pending_lookup_idx.reset();
+              wave_has_unattributed_inst = true;
+              if (check_isa_failures && prev_attrib_next_pc) {
+                rocprofiler_thread_trace_decoder_pc_t cur =
+                    *prev_attrib_next_pc;
+                for (int step = 0; step < 32; ++step) {
+                  for (auto& entry : ctx.wave_failed_isa_lookups) {
+                    if (entry.pc.code_object_id == cur.code_object_id &&
+                        entry.pc.address == cur.address) {
+                      entry.matched_unattributed_fallthrough = true;
+                    }
+                  }
+                  auto skip_it = ctx.known_skip_next.find(cur);
+                  if (skip_it == ctx.known_skip_next.end()) break;
+                  cur = skip_it->second;
+                }
+              }
+              prev_attrib_next_pc.reset();
             }
-            prev_msg_pc.reset();
             continue;
           }
           if (pc.code_object_id != last_co_id) {
@@ -282,48 +319,25 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
                 llvm::toString(inst_size.takeError());
             break;
           }
+          wave_attributed_count++;
           if (check_isa_failures) {
-            // A classic gfx9 s_barrier emits two records (MESSAGE + IMMED) at
-            // the same PC, for which the stitcher probes line->next only once.
-            // Keep the pending lookahead open across the paired IMMED token.
-            const bool is_barrier_second_half =
-                prev_msg_pc &&
-                inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED &&
-                prev_msg_pc->code_object_id == pc.code_object_id &&
-                prev_msg_pc->address == pc.address;
-            if (!is_barrier_second_half) {
-              if (pending_lookup_idx) {
-                ctx.wave_failed_isa_lookups[*pending_lookup_idx].benign_count++;
-                pending_lookup_idx.reset();
-              }
-              const uint64_t next_addr = pc.address + *inst_size;
-              for (size_t idx = 0; idx < ctx.wave_failed_isa_lookups.size();
-                   ++idx) {
-                const auto& entry = ctx.wave_failed_isa_lookups[idx];
-                if (entry.pc.code_object_id == pc.code_object_id &&
-                    entry.pc.address == next_addr) {
-                  pending_lookup_idx = idx;
-                  break;
-                }
-              }
-            }
-            if (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_MESSAGE)
-              prev_msg_pc = pc;
-            else
-              prev_msg_pc.reset();
+            prev_attrib_next_pc = rocprofiler_thread_trace_decoder_pc_t{
+                pc.address + *inst_size, pc.code_object_id};
           }
         }
         if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
             ctx.code_object_decode_error)
           break;
-        if (pending_lookup_idx)
-          ctx.wave_failed_isa_lookups[*pending_lookup_idx].benign_count++;
+        if (wave_attributed_count == 0 && wave_has_unattributed_inst)
+          any_unattributed_only_wave = true;
       }
       if (!ctx.unresolved_raw_pc_addr && !ctx.unknown_code_object_id &&
           !ctx.code_object_decode_error && check_isa_failures) {
         for (const auto& entry : ctx.wave_failed_isa_lookups) {
-          if (entry.benign_count == 0 ||
-              (has_unattributed_inst && entry.count > entry.benign_count)) {
+          const bool is_known_fallthrough =
+              ctx.known_fallthrough_pcs.count(entry.pc) != 0;
+          if (!is_known_fallthrough || entry.matched_unattributed_fallthrough ||
+              any_unattributed_only_wave) {
             ctx.code_object_decode_error = entry.error;
             break;
           }

@@ -73,14 +73,32 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
   };
   if (has_shared_header) {
     llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 4>> seen_exit;
-    llvm::DenseMap<BackEdge, uint64_t> taken_counts;
+    llvm::DenseMap<BackEdge, size_t> first_taken_index;
     llvm::DenseMap<BackEdge, uint64_t> non_taken_counts;
+    std::optional<std::pair<size_t, rocprofiler_thread_trace_decoder_pc_t>>
+        last_jump_before_gap;
+    bool in_gap = false;
     for (size_t i = 0; i < wave.instructions_size; i++) {
       const auto& inst = wave.instructions_array[i];
       if (is_null_pc(inst)) {
         if (inst.category != ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT)
           seen_exit.clear();
+        in_gap = true;
         continue;
+      }
+      if (in_gap) {
+        if (last_jump_before_gap &&
+            last_jump_before_gap->second.code_object_id ==
+                inst.pc.code_object_id &&
+            inst.pc.address <= last_jump_before_gap->second.address) {
+          BackEdge candidate{last_jump_before_gap->second.code_object_id,
+                             last_jump_before_gap->second.address,
+                             inst.pc.address};
+          if (loop_map.count(candidate))
+            first_taken_index.try_emplace(candidate,
+                                          last_jump_before_gap->first);
+        }
+        in_gap = false;
       }
       HeaderKey pc_key{inst.pc.code_object_id, inst.pc.address};
       if (auto it = seen_exit.find(pc_key); it != seen_exit.end())
@@ -102,7 +120,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
               exits_into.emplace_back(prev_edge, edge);
           }
           if (taken && *taken == edge) {
-            taken_counts[edge]++;
+            first_taken_index.try_emplace(edge, i);
           } else if (!jump_before_null) {
             non_taken_counts[edge]++;
             if (std::find(exited.begin(), exited.end(), edge) == exited.end())
@@ -110,6 +128,10 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
           }
         }
       }
+      if (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP)
+        last_jump_before_gap = {i, inst.pc};
+      else
+        last_jump_before_gap.reset();
     }
 
     // When an inner loop exits early (before reaching its unconditional
@@ -117,8 +139,9 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
     // between the inner and outer shared-header edges. For any unordered pair
     // sharing a header with no direct exit-order edge, infer (inner, outer)
     // when one edge never executes non-taken while the other does, or when
-    // neither executes non-taken (e.g. a wave cut off before loop exit) and
-    // one back-edge is taken strictly more often than the other.
+    // neither executes non-taken (e.g. a wave cut off before outer exit) by
+    // the earliest taken back-edge order (an inner loop finishes its first
+    // iteration before its enclosing outer loop does).
     for (const auto& [_, edges] : edges_by_header) {
       if (edges.size() < 2) continue;
       for (size_t a = 0; a < edges.size(); ++a) {
@@ -133,12 +156,15 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
           } else if (ntb == 0 && nta > 0) {
             exits_into.emplace_back(eb, ea);
           } else if (nta == 0 && ntb == 0) {
-            const uint64_t ta = taken_counts.lookup(ea);
-            const uint64_t tb = taken_counts.lookup(eb);
-            if (ta > tb)
-              exits_into.emplace_back(ea, eb);
-            else if (tb > ta)
-              exits_into.emplace_back(eb, ea);
+            auto ita = first_taken_index.find(ea);
+            auto itb = first_taken_index.find(eb);
+            if (ita != first_taken_index.end() &&
+                itb != first_taken_index.end()) {
+              if (ita->second < itb->second)
+                exits_into.emplace_back(ea, eb);
+              else if (itb->second < ita->second)
+                exits_into.emplace_back(eb, ea);
+            }
           }
         }
       }

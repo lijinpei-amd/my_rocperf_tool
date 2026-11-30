@@ -713,5 +713,74 @@ TEST(DetectLoopsTest,
   }
 }
 
+// Shared-header nested loops with varying inner trip counts (2, 1, 1, 1) where
+// the outer closing branch is taken more often (3x) than the unconditional
+// inner back-edge (1x): removing only the final non-taken outer branch must
+// keep both loops' denominators at 4 outer passes and 5 inner passes.
+TEST(DetectLoopsTest,
+     VaryingInnerTripCountsPreserveOuterAndInnerPassesWhenPartial) {
+  constexpr uint64_t kSharedHeader = 0x100;
+  constexpr uint64_t kEarlyExitBranch = 0x104;
+  constexpr uint64_t kOuterBranch = 0x108;
+  constexpr uint64_t kInnerBranch = 0x110;
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kSharedHeader};
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kSharedHeader};
+
+  for (bool complete : {true, false}) {
+    SCOPED_TRACE(complete ? "complete" : "partial");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+      inst.duration = kDuration;
+    };
+
+    for (int outer = 0; outer < 4; ++outer) {
+      const int trips = (outer == 0) ? 2 : 1;
+      for (int inner = 0; inner < trips; ++inner) {
+        add(kSharedHeader, kSalu);
+        if (inner == trips - 1) {
+          add(kEarlyExitBranch, kNext);
+          break;
+        }
+        add(kEarlyExitBranch, kJump);
+        add(kInnerBranch, kJump);
+      }
+      if (outer == 3 && !complete) break;
+      add(kOuterBranch, outer == 3 ? kNext : kJump);
+    }
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave);
+    ASSERT_EQ(info.loops.size(), 2u);
+    const DetectedLoop* inner_loop = nullptr;
+    const DetectedLoop* outer_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner_loop = &loop;
+      if (loop.back_edge == kOuter) outer_loop = &loop;
+    }
+    ASSERT_NE(inner_loop, nullptr);
+    ASSERT_NE(outer_loop, nullptr);
+
+    const uint64_t expected_outer_insts = complete ? 14u : 13u;
+    const uint64_t expected_inner_insts = complete ? 15u : 14u;
+    EXPECT_EQ(outer_loop->stats.iteration_count, 4u);
+    EXPECT_EQ(outer_loop->stats.total_inst_count, expected_outer_insts);
+    EXPECT_EQ(outer_loop->stats.total_duration,
+              expected_outer_insts * kDuration);
+
+    EXPECT_EQ(inner_loop->stats.iteration_count, 5u);
+    EXPECT_EQ(inner_loop->stats.total_inst_count, expected_inner_insts);
+    EXPECT_EQ(inner_loop->stats.total_duration,
+              expected_inner_insts * kDuration);
+  }
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool
