@@ -721,8 +721,15 @@ inline bool is_skipped_category(InstCategory cat)
   _apply_unique_replace(_src "${_old_5b}" "${_new_5b}" "stitchWave-validate-remaining-pcs")
 
   # Hunk 5c: Support excluded gfx12 s_barrier_wait at wave entry (index == 0)
-  # using wave.begin_time instead of skipping index 0.
-  set(_old_5c "        if (index <= prev_index) continue;
+  # using wave.begin_time while preserving upstream's deduplication of repeated
+  # barrier entries at the same index (index <= prev_index).
+  set(_old_5c "    size_t prev_index = 0;
+    size_t timeline_index = 0;
+    int64_t current_time = wave.begin_time;
+
+    for (auto& [index, pc] : barriers)
+    {
+        if (index <= prev_index) continue;
 
         insts.insert(insts.end(), wave.instructions.begin() + prev_index, wave.instructions.begin() + index);
 
@@ -733,7 +740,15 @@ inline bool is_skipped_category(InstCategory cat)
         inst.category = WaveInstCategory::IMMED;
         inst.pc = pc;
         inst.time = previous.time + previous.duration;")
-  set(_new_5c "        if (index < prev_index || (index == 0 && !insts.empty())) continue;
+  set(_new_5c "    size_t prev_index = 0;
+    bool has_prev = false;
+    size_t timeline_index = 0;
+    int64_t current_time = wave.begin_time;
+
+    for (auto& [index, pc] : barriers)
+    {
+        if (has_prev && index <= prev_index) continue;
+        has_prev = true;
 
         insts.insert(insts.end(), wave.instructions.begin() + prev_index, wave.instructions.begin() + index);
 
