@@ -71,6 +71,21 @@ struct WorkerPhaseTimers {
 
 namespace my_rocperf_tool {
 
+extern "C" {
+typedef void (*my_rocperf_tool_stitch_wave_begin_fn)(void* userdata);
+typedef void (*my_rocperf_tool_stitch_required_isa_failure_fn)(
+    rocprofiler_thread_trace_decoder_pc_t pc, void* userdata);
+struct my_rocperf_tool_stitch_provenance_observer_t {
+  my_rocperf_tool_stitch_wave_begin_fn on_wave_begin;
+  my_rocperf_tool_stitch_required_isa_failure_fn on_required_failure;
+  void* userdata;
+};
+
+my_rocperf_tool_stitch_provenance_observer_t
+my_rocperf_tool_set_stitch_provenance_observer(
+    my_rocperf_tool_stitch_provenance_observer_t observer);
+}
+
 bool triggers_decoder_classifier_init(std::string_view inst_text) {
   if (inst_text.empty()) return false;
   if (inst_text.find("branch") != std::string_view::npos) return false;
@@ -132,6 +147,11 @@ struct trace_decoder_context {
   llvm::DenseMap<rocprofiler_thread_trace_decoder_pc_t,
                  rocprofiler_thread_trace_decoder_pc_t>
       known_mismatch_scan_next;
+  // True once our provenance-instrumented Stitcher has started stitching at
+  // least one wave for this trace. When true, Stitcher directly reports every
+  // required ISA lookup failure at its call site via on_required_failure, so
+  // RECORD_WAVE does not apply the mock-decode_fn fallback heuristic.
+  bool used_provenance_stitcher = false;
   // Distinct non-NONE decoder INFO notifications in first-seen order.
   std::vector<rocprofiler_thread_trace_decoder_info_t> decoder_infos;
 
@@ -228,6 +248,53 @@ void record_wave_isa_failure(trace_decoder_context& ctx,
        /*matched_unattributed_fallthrough=*/false});
 }
 
+void on_stitch_wave_begin(void* userdata) {
+  auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
+  ctx.used_provenance_stitcher = true;
+}
+
+void on_stitch_required_isa_failure(rocprofiler_thread_trace_decoder_pc_t pc,
+                                    void* userdata) {
+  auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
+  ctx.used_provenance_stitcher = true;
+  if (ctx.code_object_decode_error) return;
+  if (pc.code_object_id == 0) {
+    if (!ctx.unresolved_raw_pc_addr) ctx.unresolved_raw_pc_addr = pc.address;
+    return;
+  }
+  const auto* obj = ctx.disas.find_code_object(pc.code_object_id);
+  if (!obj) {
+    if (!ctx.unknown_code_object_id)
+      ctx.unknown_code_object_id = pc.code_object_id;
+    return;
+  }
+  for (const auto& entry : ctx.wave_failed_isa_lookups) {
+    if (entry.pc.code_object_id == pc.code_object_id &&
+        entry.pc.address == pc.address) {
+      ctx.code_object_decode_error = entry.error;
+      return;
+    }
+  }
+  auto err = obj->try_size_at(pc.address);
+  if (!err) ctx.code_object_decode_error = llvm::toString(err.takeError());
+}
+
+struct ScopedStitchProvenanceObserver {
+  explicit ScopedStitchProvenanceObserver(trace_decoder_context& ctx)
+      : prev_(my_rocperf_tool_set_stitch_provenance_observer(
+            {&on_stitch_wave_begin, &on_stitch_required_isa_failure, &ctx})) {}
+  ~ScopedStitchProvenanceObserver() {
+    my_rocperf_tool_set_stitch_provenance_observer(prev_);
+  }
+  ScopedStitchProvenanceObserver(const ScopedStitchProvenanceObserver&) =
+      delete;
+  ScopedStitchProvenanceObserver& operator=(
+      const ScopedStitchProvenanceObserver&) = delete;
+
+ private:
+  my_rocperf_tool_stitch_provenance_observer_t prev_;
+};
+
 rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
     char* isa_instruction, uint64_t* isa_memory_size, uint64_t* isa_size,
     rocprofiler_thread_trace_decoder_pc_t pc, void* userdata) {
@@ -272,13 +339,15 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
   *isa_size = *text_size;
   *isa_memory_size = *inst_size;
   const std::string_view text_view(isa_instruction, *text_size);
-  const rocprofiler_thread_trace_decoder_pc_t next_pc{pc.address + *inst_size,
-                                                      pc.code_object_id};
-  ctx.known_fallthrough_pcs.insert(next_pc);
-  if (is_decoder_skipped_instruction(text_view))
-    ctx.known_skip_next[pc] = next_pc;
-  if (!stops_decoder_mismatch_scan(text_view))
-    ctx.known_mismatch_scan_next[pc] = next_pc;
+  if (!ctx.used_provenance_stitcher) {
+    const rocprofiler_thread_trace_decoder_pc_t next_pc{pc.address + *inst_size,
+                                                        pc.code_object_id};
+    ctx.known_fallthrough_pcs.insert(next_pc);
+    if (is_decoder_skipped_instruction(text_view))
+      ctx.known_skip_next[pc] = next_pc;
+    if (!stops_decoder_mismatch_scan(text_view))
+      ctx.known_mismatch_scan_next[pc] = next_pc;
+  }
   if (triggers_decoder_classifier_init(text_view)) {
     ctx.classifier_initialized = true;
   }
@@ -309,7 +378,8 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
               trace_events);
       uint64_t last_co_id = 0;
       const ObjectFileInfo* last_obj = nullptr;
-      const bool check_isa_failures = !ctx.wave_failed_isa_lookups.empty();
+      const bool check_isa_failures =
+          !ctx.used_provenance_stitcher && !ctx.wave_failed_isa_lookups.empty();
       bool any_unattributed_inst = false;
       bool any_unattributed_only_wave = false;
       for (size_t wave_n = 0; wave_n < trace_size; wave_n++) {
@@ -403,7 +473,11 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
                 const auto& entry = ctx.wave_failed_isa_lookups[idx];
                 if (entry.pc.code_object_id == next_pc.code_object_id &&
                     entry.pc.address == next_pc.address) {
-                  pending_benign_idx = idx;
+                  if (inst.category ==
+                      ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP)
+                    ctx.wave_failed_isa_lookups[idx].benign_attributed_count++;
+                  else
+                    pending_benign_idx = idx;
                   break;
                 }
               }
@@ -412,7 +486,10 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
               prev_msg_pc = pc;
             else
               prev_msg_pc.reset();
-            prev_attrib_next_pc = next_pc;
+            if (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP)
+              prev_attrib_next_pc.reset();
+            else
+              prev_attrib_next_pc = next_pc;
           }
         }
         if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
@@ -453,8 +530,7 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
               entry.benign_attributed_count + entry.benign_tail_mismatch_count;
           if (entry.saw_unknown_fallthrough ||
               entry.matched_unattributed_fallthrough ||
-              any_unattributed_only_wave ||
-              (any_unattributed_inst && entry.count > max_benign)) {
+              any_unattributed_only_wave || entry.count > max_benign) {
             ctx.code_object_decode_error = entry.error;
             break;
           }
@@ -745,6 +821,7 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
   rocprofiler_thread_trace_decoder_status_t parse_res;
   {
     PHASE_TIMER("trace decode");
+    ScopedStitchProvenanceObserver provenance_guard(decoder_ctx);
     if (run_options.decode_fn) {
       parse_res = run_options.decode_fn(att_decoder_se_data_callback,
                                         att_decoder_trace_callback,
@@ -763,7 +840,9 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
            msg ? msg : "Unknown info parameter.");
   }
   if (!code_object_decode_error &&
-      !decoder_ctx.wave_failed_isa_lookups.empty()) {
+      !decoder_ctx.wave_failed_isa_lookups.empty() &&
+      (!decoder_ctx.used_provenance_stitcher ||
+       parse_res != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS)) {
     code_object_decode_error =
         decoder_ctx.wave_failed_isa_lookups.front().error;
   }

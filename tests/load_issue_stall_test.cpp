@@ -2200,11 +2200,13 @@ TEST_F(LoadIssueStallTest,
     }
 
     // (b) Explicit NEW_PC failure targeting known fall-through 0x24 mid-wave
-    // (after Wave 0 cached 0x1c -> 0x24, leaving unattributed records mid-wave
-    // and probing 0x24 again at 0x1c) AND before 0x1c is cached must fail.
-    for (bool cached_in_prior_wave : {false, true}) {
-      SCOPED_TRACE(cached_in_prior_wave ? "cached_in_prior_wave"
-                                        : "before_cached");
+    // (after Wave 0 cached 0x1c -> 0x24, both when records are left
+    // unattributed AND when wrong recovery attributes every record) AND before
+    // 0x1c is cached must fail.
+    for (int variant = 0; variant < 3; ++variant) {
+      SCOPED_TRACE(variant);
+      const bool cached_in_prior_wave = (variant > 0);
+      const bool all_attributed_recovery = (variant == 2);
       for (ReportKind kind : {ReportKind::StaticInst, ReportKind::LoopSummary,
                               ReportKind::None}) {
         SCOPED_TRACE(static_cast<int>(kind));
@@ -2224,7 +2226,7 @@ TEST_F(LoadIssueStallTest,
         opts.stdout_sink = [&](std::string_view s) { out += s; };
         opts.stderr_sink = [&](std::string_view s) { err += s; };
         opts.flush_stdout = [] {};
-        opts.decode_fn = [cached_in_prior_wave](
+        opts.decode_fn = [cached_in_prior_wave, all_attributed_recovery](
                              rocprof_trace_decoder_se_data_callback_t,
                              rocprof_trace_decoder_trace_callback_t trace_cb,
                              rocprof_trace_decoder_isa_callback_t isa_cb,
@@ -2255,7 +2257,10 @@ TEST_F(LoadIssueStallTest,
               query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
               ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
           WaveBuilder wb1;
-          wb1.inst(0x00, kImmed).null_pc().inst(0x1c, kValu);
+          if (all_attributed_recovery)
+            wb1.inst(0x00, kImmed).inst(0x18, kImmed).inst(0x1c, kValu);
+          else
+            wb1.inst(0x00, kImmed).null_pc().inst(0x1c, kValu);
           auto w1 = wb1.wave();
           trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w1, 1,
                    userdata);
@@ -2268,6 +2273,40 @@ TEST_F(LoadIssueStallTest,
             << err;
         EXPECT_EQ(err.find("contained no loop"), std::string::npos) << err;
       }
+    }
+
+    // (c) Taken JUMP at end of .text followed by an unattributed record (e.g.
+    // target mismatched) does not blame the branch's discarded sequential PC.
+    {
+      std::string out, err;
+      CliRunOptions opts;
+      opts.jobs = 1;
+      opts.stdout_sink = [&](std::string_view s) { out += s; };
+      opts.stderr_sink = [&](std::string_view s) { err += s; };
+      opts.flush_stdout = [] {};
+      opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
+                          rocprof_trace_decoder_trace_callback_t trace_cb,
+                          rocprof_trace_decoder_isa_callback_t isa_cb,
+                          void* userdata) {
+        EXPECT_EQ(query_isa(isa_cb, userdata, {0x00, 1}),
+                  ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+        EXPECT_EQ(query_isa(isa_cb, userdata, {0x1c, 1}),
+                  ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        WaveBuilder wb;
+        wb.inst(0x00, kImmed).inst(0x1c, kJump).null_pc();
+        auto w = wb.wave();
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      };
+      int rc = run_cli(dir.string(), static_json_config(),
+                       static_inst_options(), opts);
+      EXPECT_EQ(rc, 0) << err;
+      EXPECT_NE(err.find("[summary] 1 trace(s), 1 waves, 2 instructions"),
+                std::string::npos)
+          << err;
     }
     fs::remove_all(dir);
   }

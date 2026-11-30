@@ -1,0 +1,400 @@
+# Fail-closed configure-time patch for pinned rocprof-trace-decoder's
+# stitch/stitch.cpp. Exposes a thread-local observer reporting exact required
+# ISA lookup failures at their stitchWave call sites without modifying the
+# 3rd_party/rocm-systems git submodule or changing any public decoder API.
+
+set(_ROCPROF_STITCH_EXPECTED_SHA256
+    "275ae4264facbb1060dabd78f5e216dd7abd680676963fb38c08b20ae29a5dcb")
+
+function(_apply_unique_replace content_var old_text new_text label)
+  set(_content "${${content_var}}")
+  string(FIND "${_content}" "${old_text}" _first_pos)
+  if(_first_pos EQUAL -1)
+    message(FATAL_ERROR
+      "apply_stitch_provenance: anchor '${label}' not found in pinned stitch.cpp")
+  endif()
+  string(FIND "${_content}" "${old_text}" _last_pos REVERSE)
+  if(NOT _first_pos EQUAL _last_pos)
+    message(FATAL_ERROR
+      "apply_stitch_provenance: anchor '${label}' matched multiple times in pinned stitch.cpp")
+  endif()
+  string(REPLACE "${old_text}" "${new_text}" _updated "${_content}")
+  set(${content_var} "${_updated}" PARENT_SCOPE)
+endfunction()
+
+function(apply_rocprof_stitch_provenance orig_path out_path)
+  if(NOT EXISTS "${orig_path}")
+    message(FATAL_ERROR "Pinned stitch.cpp not found: ${orig_path}")
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${orig_path}")
+
+  file(SHA256 "${orig_path}" _actual_sha256)
+  if(NOT _actual_sha256 STREQUAL "${_ROCPROF_STITCH_EXPECTED_SHA256}")
+    message(FATAL_ERROR
+      "Pinned ${orig_path} SHA-256 mismatch:\n"
+      "  expected: ${_ROCPROF_STITCH_EXPECTED_SHA256}\n"
+      "  actual:   ${_actual_sha256}\n"
+      "Review and update 3rd_party/patches/apply_stitch_provenance.cmake before building.")
+  endif()
+
+  file(READ "${orig_path}" _src)
+
+  # Hunk 1: Thread-local provenance observer registration (default-visible C
+  # entry point, zero behavior change when observer callbacks are null).
+  set(_old_1 "#define MAX_FAILED_STTICHES 1000")
+  set(_new_1 "#define MAX_FAILED_STTICHES 1000
+
+extern \"C\"
+{
+typedef void (*my_rocperf_tool_stitch_wave_begin_fn)(void* userdata);
+typedef void (*my_rocperf_tool_stitch_required_isa_failure_fn)(
+    rocprofiler_thread_trace_decoder_pc_t pc, void* userdata);
+struct my_rocperf_tool_stitch_provenance_observer_t
+{
+    my_rocperf_tool_stitch_wave_begin_fn           on_wave_begin;
+    my_rocperf_tool_stitch_required_isa_failure_fn on_required_failure;
+    void*                                          userdata;
+};
+
+static thread_local my_rocperf_tool_stitch_provenance_observer_t
+    g_my_rocperf_tool_stitch_observer{nullptr, nullptr, nullptr};
+
+__attribute__((visibility(\"default\")))
+my_rocperf_tool_stitch_provenance_observer_t
+my_rocperf_tool_set_stitch_provenance_observer(
+    my_rocperf_tool_stitch_provenance_observer_t observer)
+{
+    auto prev = g_my_rocperf_tool_stitch_observer;
+    g_my_rocperf_tool_stitch_observer = observer;
+    return prev;
+}
+}
+
+namespace
+{
+inline void notify_stitch_wave_begin()
+{
+    if (g_my_rocperf_tool_stitch_observer.on_wave_begin)
+        g_my_rocperf_tool_stitch_observer.on_wave_begin(
+            g_my_rocperf_tool_stitch_observer.userdata);
+}
+
+inline void notify_stitch_required_failure(pcinfo_t pc)
+{
+    if (g_my_rocperf_tool_stitch_observer.on_required_failure)
+        g_my_rocperf_tool_stitch_observer.on_required_failure(
+            pc, g_my_rocperf_tool_stitch_observer.userdata);
+}
+}  // namespace")
+  _apply_unique_replace(_src "${_old_1}" "${_new_1}" "observer-registration")
+
+  # Hunk 2: Track deferred next-PC failure and mismatch-scan state in stitchWave,
+  # report explicit pc_infos failures immediately, and report bValid(inst.pc) /
+  # SKIP / taken-branch target failures accurately.
+  set(_old_2 "    assemblyLinePtr line = nullptr;
+    assemblyLinePtr next = nullptr;
+
+    barrier_list_t barrier_gap{};
+
+    while (inst_index < insts.size() && num_failed_stitches < MAX_FAILED_STTICHES)
+    {
+        while (pc_info_index < wave.pc_infos.size() && wave.pc_infos.at(pc_info_index).first <= inst_index)
+        {
+            if (wave.pc_infos.at(pc_info_index).first == inst_index)
+            {
+                auto pc = wave.pc_infos.at(pc_info_index).second;
+                try
+                {
+                    auto result = pctranslator->getcode(pc);
+                    if (!result) throw std::exception();
+
+                    insts.at(inst_index).pc = wave.pc_infos.at(pc_info_index).second;
+                }
+                catch (const std::exception&)
+                {
+                    if (pc_info_index + 1 < wave.pc_infos.size())
+                    {
+                        auto next_inst = wave.pc_infos.at(pc_info_index + 1).first;
+                        skipped_stitchs += next_inst - inst_index;
+                        inst_index = next_inst;
+                        if (inst_index >= insts.size()) return {inst_index, barrier_gap};
+                    }
+                }
+            }
+            pc_info_index++;
+        }
+
+        Instruction& inst = insts.at(inst_index);
+
+        if (inst.category == WaveInstCategory::TRAP)
+        {
+            inst_index++;
+            continue;
+        }
+#ifndef ARCH_MODEL
+        else if (bValid(inst.pc))
+#else
+        else if (bValid(inst.pc) || inst_index == 0)
+#endif
+        {
+            inst_index++;
+            next = nullptr;
+            try
+            {
+                line = pctranslator->getcode(inst.pc);
+                if (line) try
+                    {
+                        while (line && bValid(line->next) && line->cat == InstCategory::SKIP)
+                        {
+                            inst.pc = line->next;
+                            line = pctranslator->getcode(line->next);
+                        }
+
+                        // Edge case: First instruction is s_barrier
+                        if (line->cat == InstCategory::GFX9_BARRIER && inst_index < insts.size())
+                        {
+                            insts.at(inst_index).pc = inst.pc;
+                            inst_index++;
+                        }
+
+                        if (line->cat == InstCategory::BRANCH && inst.category == WaveInstCategory::JUMP)
+                            next = pctranslator->jump(*line);
+                        else
+                            next = pctranslator->getcode(line->next);
+                    }
+                    catch (...)
+                    {}
+            }
+            catch (...)
+            {
+                return {0, barrier_gap};
+            }
+            continue;
+        }
+
+        line = std::move(next);
+        next = nullptr;
+
+        if (!line || inst.category == WaveInstCategory::WAVE_NOT_FINISHED) break;
+
+        try
+        {
+            next = pctranslator->getcode(line->next);
+        }
+        catch (...)
+        {}")
+
+  set(_new_2 "    assemblyLinePtr line = nullptr;
+    assemblyLinePtr next = nullptr;
+    std::optional<pcinfo_t> next_failed_pc;
+    bool in_mismatch_scan = false;
+
+    barrier_list_t barrier_gap{};
+
+    while (inst_index < insts.size() && num_failed_stitches < MAX_FAILED_STTICHES)
+    {
+        while (pc_info_index < wave.pc_infos.size() && wave.pc_infos.at(pc_info_index).first <= inst_index)
+        {
+            if (wave.pc_infos.at(pc_info_index).first == inst_index)
+            {
+                auto pc = wave.pc_infos.at(pc_info_index).second;
+                try
+                {
+                    auto result = pctranslator->getcode(pc);
+                    if (!result) throw std::exception();
+
+                    insts.at(inst_index).pc = wave.pc_infos.at(pc_info_index).second;
+                }
+                catch (const std::exception&)
+                {
+                    notify_stitch_required_failure(pc);
+                    if (pc_info_index + 1 < wave.pc_infos.size())
+                    {
+                        auto next_inst = wave.pc_infos.at(pc_info_index + 1).first;
+                        skipped_stitchs += next_inst - inst_index;
+                        inst_index = next_inst;
+                        if (inst_index >= insts.size()) return {inst_index, barrier_gap};
+                    }
+                }
+            }
+            pc_info_index++;
+        }
+
+        Instruction& inst = insts.at(inst_index);
+
+        if (inst.category == WaveInstCategory::TRAP)
+        {
+            inst_index++;
+            continue;
+        }
+#ifndef ARCH_MODEL
+        else if (bValid(inst.pc))
+#else
+        else if (bValid(inst.pc) || inst_index == 0)
+#endif
+        {
+            inst_index++;
+            next = nullptr;
+            next_failed_pc.reset();
+            in_mismatch_scan = false;
+            try
+            {
+                line = pctranslator->getcode(inst.pc);
+                if (line) try
+                    {
+                        while (line && bValid(line->next) && line->cat == InstCategory::SKIP)
+                        {
+                            inst.pc = line->next;
+                            try
+                            {
+                                line = pctranslator->getcode(line->next);
+                            }
+                            catch (...)
+                            {
+                                notify_stitch_required_failure(inst.pc);
+                                throw;
+                            }
+                        }
+
+                        // Edge case: First instruction is s_barrier
+                        if (line->cat == InstCategory::GFX9_BARRIER && inst_index < insts.size())
+                        {
+                            insts.at(inst_index).pc = inst.pc;
+                            inst_index++;
+                        }
+
+                        if (line->cat == InstCategory::BRANCH && inst.category == WaveInstCategory::JUMP)
+                        {
+                            try
+                            {
+                                next = pctranslator->jump(*line);
+                            }
+                            catch (...)
+                            {
+                                notify_stitch_required_failure(line->to_line);
+                                throw;
+                            }
+                        }
+                        else
+                        {
+                            try
+                            {
+                                next = pctranslator->getcode(line->next);
+                            }
+                            catch (...)
+                            {
+                                next_failed_pc = line->next;
+                                throw;
+                            }
+                        }
+                    }
+                    catch (...)
+                    {}
+            }
+            catch (...)
+            {
+                notify_stitch_required_failure(inst.pc);
+                return {0, barrier_gap};
+            }
+            continue;
+        }
+
+        line = std::move(next);
+        next = nullptr;
+        auto cur_failed_pc = next_failed_pc;
+        next_failed_pc.reset();
+
+        if (!line || inst.category == WaveInstCategory::WAVE_NOT_FINISHED)
+        {
+            if (!line && inst.category != WaveInstCategory::WAVE_NOT_FINISHED &&
+                cur_failed_pc && !in_mismatch_scan)
+                notify_stitch_required_failure(*cur_failed_pc);
+            break;
+        }
+
+        try
+        {
+            next = pctranslator->getcode(line->next);
+        }
+        catch (...)
+        {
+            next_failed_pc = line->next;
+        }")
+  _apply_unique_replace(_src "${_old_2}" "${_new_2}" "stitchWave-lookup-sites")
+
+  # Hunk 3: Clear discarded sequential next_failed_pc when taken branch
+  # overwrites next, and report required jump target failure if jump() throws.
+  set(_old_3 "        else if (line->cat == InstCategory::BRANCH)
+        {
+            if (inst.category != WaveInstCategory::JUMP) break;
+            next = pctranslator->jump(*line);
+        }")
+  set(_new_3 "        else if (line->cat == InstCategory::BRANCH)
+        {
+            if (inst.category != WaveInstCategory::JUMP) break;
+            next_failed_pc.reset();
+            try
+            {
+                next = pctranslator->jump(*line);
+            }
+            catch (...)
+            {
+                notify_stitch_required_failure(line->to_line);
+                throw;
+            }
+        }")
+  _apply_unique_replace(_src "${_old_3}" "${_new_3}" "stitchWave-branch-jump")
+
+  # Hunk 4: Clear next_failed_pc when try_match_swapped reassigns next = line,
+  # and update in_mismatch_scan on bMatched.
+  set(_old_4 "                insts.at(inst_index + 1) = temp;
+                next = line;
+            }")
+  set(_new_4 "                insts.at(inst_index + 1) = temp;
+                next = line;
+                next_failed_pc.reset();
+            }")
+  _apply_unique_replace(_src "${_old_4}" "${_new_4}" "stitchWave-swapped")
+
+  set(_old_5 "        if (bMatched)
+        {
+            inst.pc = line->addr;
+            inst_index++;
+            num_failed_stitches = 0;
+            line->parsed = true;
+        }
+        else { num_failed_stitches++; }")
+  set(_new_5 "        if (bMatched)
+        {
+            inst.pc = line->addr;
+            inst_index++;
+            num_failed_stitches = 0;
+            in_mismatch_scan = false;
+            line->parsed = true;
+        }
+        else
+        {
+            num_failed_stitches++;
+            in_mismatch_scan = true;
+        }")
+  _apply_unique_replace(_src "${_old_5}" "${_new_5}" "stitchWave-matched-flag")
+
+  # Hunk 6: Notify observer when Stitcher::stitch begins a wave.
+  set(_old_6 "    auto stitch_rate = stitchWave(wave);")
+  set(_new_6 "    notify_stitch_wave_begin();
+    auto stitch_rate = stitchWave(wave);")
+  _apply_unique_replace(_src "${_old_6}" "${_new_6}" "stitch-wave-begin")
+
+  get_filename_component(_out_dir "${out_path}" DIRECTORY)
+  file(MAKE_DIRECTORY "${_out_dir}")
+  set(_need_write TRUE)
+  if(EXISTS "${out_path}")
+    file(READ "${out_path}" _existing)
+    if(_existing STREQUAL "${_src}")
+      set(_need_write FALSE)
+    endif()
+  endif()
+  if(_need_write)
+    file(WRITE "${out_path}" "${_src}")
+  endif()
+endfunction()
