@@ -384,15 +384,32 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       return false;
     };
     using ExitPassOrder = llvm::SmallVector<std::pair<PcKey, uint32_t>, 4>;
-    struct OriginReachState {
-      llvm::SmallDenseSet<PcKey, 8> visited;
-      llvm::SmallVector<PcKey, 8> queue;
+    struct BlockReachState {
+      llvm::SmallDenseSet<uint32_t, 8> visited;
+      llvm::SmallVector<uint32_t, 8> queue;
       size_t head = 0;
     };
-    llvm::DenseMap<HeaderKey, llvm::DenseMap<PcKey, OriginReachState>>
-        reachable_from_cache;
-    llvm::DenseMap<HeaderKey, llvm::DenseMap<PcKey, OriginReachState>>
-        backward_reach_cache;
+    struct HeaderReachIndex {
+      llvm::DenseMap<PcKey, uint32_t> pc_to_id;
+      std::vector<uint32_t> scc_id;
+      std::vector<uint32_t> scc_size;
+      std::vector<uint32_t> block_id;
+      std::vector<uint32_t> block_pos;
+      std::vector<uint32_t> chain_id;
+      std::vector<uint32_t> chain_pos;
+      uint32_t num_chains = 0;
+      bool has_exact_chain_reach = false;
+      std::vector<uint32_t> reach_min;
+      std::vector<llvm::SmallVector<uint32_t, 2>> block_adj;
+      std::vector<llvm::SmallVector<uint32_t, 2>> block_rev_adj;
+      std::vector<uint32_t> post1;
+      std::vector<uint32_t> min_post1;
+      std::vector<uint32_t> post2;
+      std::vector<uint32_t> min_post2;
+      llvm::DenseMap<uint32_t, BlockReachState> fwd_bfs;
+      llvm::DenseMap<uint32_t, BlockReachState> bwd_bfs;
+    };
+    llvm::DenseMap<HeaderKey, HeaderReachIndex> reach_indices;
     auto taken_reachable = [&](const HeaderKey& header, const PcKey& from_pc,
                                const PcKey& to_pc) -> bool {
       const auto u_it = union_taken_edges.find(header);
@@ -400,59 +417,311 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       if (u_it->second.count({from_pc, to_pc}) != 0) return true;
       const auto adj_h = taken_adj.find(header);
       if (adj_h == taken_adj.end()) return false;
-      const auto start_it = adj_h->second.find(from_pc);
-      if (start_it == adj_h->second.end()) return false;
+      if (adj_h->second.find(from_pc) == adj_h->second.end()) return false;
       const auto rev_h = taken_rev_adj.find(header);
       if (rev_h == taken_rev_adj.end()) return false;
-      const auto rev_start_it = rev_h->second.find(to_pc);
-      if (rev_start_it == rev_h->second.end()) return false;
-      auto& by_target = backward_reach_cache[header];
-      if (auto bt_it = by_target.find(to_pc); bt_it != by_target.end()) {
-        if (bt_it->second.visited.count(from_pc) != 0) return true;
+      if (rev_h->second.find(to_pc) == rev_h->second.end()) return false;
+
+      auto [idx_it, idx_inserted] = reach_indices.try_emplace(header);
+      HeaderReachIndex& idx = idx_it->second;
+      if (idx_inserted) {
+        std::vector<llvm::SmallVector<uint32_t, 2>> adj;
+        auto get_id = [&](const PcKey& pk) -> uint32_t {
+          auto [it, ins] =
+              idx.pc_to_id.try_emplace(pk, static_cast<uint32_t>(adj.size()));
+          if (ins) adj.emplace_back();
+          return it->second;
+        };
+        for (const auto& [src, dsts] : adj_h->second) {
+          const uint32_t u = get_id(src);
+          for (const PcKey& dst : dsts) {
+            const uint32_t v = get_id(dst);
+            adj[u].push_back(v);
+          }
+        }
+        const uint32_t num_v = static_cast<uint32_t>(adj.size());
+        // Iterative Tarjan SCC condensation (emits SCCs in reverse topological
+        // order: every SCC DAG edge a -> b satisfies a > b).
+        std::vector<uint32_t> disc(num_v, 0);
+        std::vector<uint32_t> low(num_v, 0);
+        std::vector<uint8_t> on_stack(num_v, 0);
+        std::vector<uint32_t> tarjan_stack;
+        tarjan_stack.reserve(num_v);
+        idx.scc_id.assign(num_v, 0);
+        uint32_t timer = 0;
+        uint32_t num_sccs = 0;
+        struct TarjanFrame {
+          uint32_t u;
+          size_t edge_idx;
+        };
+        std::vector<TarjanFrame> call_stack;
+        call_stack.reserve(num_v);
+        for (uint32_t start = 0; start < num_v; ++start) {
+          if (disc[start] != 0) continue;
+          disc[start] = low[start] = ++timer;
+          tarjan_stack.push_back(start);
+          on_stack[start] = 1;
+          call_stack.push_back({start, 0});
+          while (!call_stack.empty()) {
+            auto& f = call_stack.back();
+            const uint32_t u = f.u;
+            if (f.edge_idx < adj[u].size()) {
+              const uint32_t w = adj[u][f.edge_idx++];
+              ++g_last_reachability_visits;
+              if (disc[w] == 0) {
+                disc[w] = low[w] = ++timer;
+                tarjan_stack.push_back(w);
+                on_stack[w] = 1;
+                call_stack.push_back({w, 0});
+              } else if (on_stack[w]) {
+                low[u] = std::min(low[u], disc[w]);
+              }
+            } else {
+              if (low[u] == disc[u]) {
+                const uint32_t cid = num_sccs++;
+                uint32_t sz = 0;
+                for (;;) {
+                  const uint32_t x = tarjan_stack.back();
+                  tarjan_stack.pop_back();
+                  on_stack[x] = 0;
+                  idx.scc_id[x] = cid;
+                  ++sz;
+                  if (x == u) break;
+                }
+                idx.scc_size.push_back(sz);
+              }
+              const uint32_t low_u = low[u];
+              call_stack.pop_back();
+              if (!call_stack.empty()) {
+                auto& parent = call_stack.back();
+                low[parent.u] = std::min(low[parent.u], low_u);
+              }
+            }
+          }
+        }
+
+        // Build deduplicated SCC DAG in O(V + E) using vertex buckets.
+        std::vector<llvm::SmallVector<uint32_t, 1>> scc_members(num_sccs);
+        for (uint32_t u = 0; u < num_v; ++u)
+          scc_members[idx.scc_id[u]].push_back(u);
+        std::vector<llvm::SmallVector<uint32_t, 2>> scc_adj(num_sccs);
+        std::vector<uint32_t> scc_in_deg(num_sccs, 0);
+        std::vector<uint32_t> seen_mark(num_sccs, ~0u);
+        for (uint32_t su = 0; su < num_sccs; ++su) {
+          for (uint32_t u : scc_members[su]) {
+            for (uint32_t w : adj[u]) {
+              const uint32_t sw = idx.scc_id[w];
+              if (su != sw && seen_mark[sw] != su) {
+                seen_mark[sw] = su;
+                scc_adj[su].push_back(sw);
+                ++scc_in_deg[sw];
+              }
+            }
+          }
+        }
+
+        // Contract maximal linear chains (out_deg == 1 && in_deg == 1) in
+        // topological order (num_sccs - 1 down to 0) so block IDs are also
+        // strictly topologically ordered (every block edge bu -> bv has
+        // bu < bv).
+        idx.block_id.assign(num_sccs, ~0u);
+        idx.block_pos.assign(num_sccs, 0);
+        std::vector<uint32_t> block_tail;
+        uint32_t num_blocks = 0;
+        for (uint32_t s = num_sccs; s-- > 0;) {
+          if (idx.block_id[s] != ~0u) continue;
+          const uint32_t bid = num_blocks++;
+          uint32_t cur = s;
+          uint32_t pos = 0;
+          for (;;) {
+            idx.block_id[cur] = bid;
+            idx.block_pos[cur] = pos++;
+            if (scc_adj[cur].size() == 1 && scc_in_deg[scc_adj[cur][0]] == 1) {
+              cur = scc_adj[cur][0];
+              continue;
+            }
+            block_tail.push_back(cur);
+            break;
+          }
+        }
+
+        std::vector<llvm::SmallVector<uint32_t, 2>> block_adj(num_blocks);
+        std::vector<uint32_t> blk_mark(num_blocks, ~0u);
+        for (uint32_t bu = 0; bu < num_blocks; ++bu) {
+          for (uint32_t sw : scc_adj[block_tail[bu]]) {
+            const uint32_t bv = idx.block_id[sw];
+            if (blk_mark[bv] != bu) {
+              blk_mark[bv] = bu;
+              block_adj[bu].push_back(bv);
+            }
+          }
+        }
+
+        // Greedy chain decomposition of the contracted block DAG.
+        idx.chain_id.assign(num_blocks, ~0u);
+        idx.chain_pos.assign(num_blocks, 0);
+        uint32_t num_chains = 0;
+        for (uint32_t b = 0; b < num_blocks; ++b) {
+          if (idx.chain_id[b] != ~0u) continue;
+          const uint32_t cid = num_chains++;
+          uint32_t cur = b;
+          uint32_t pos = 0;
+          for (;;) {
+            idx.chain_id[cur] = cid;
+            idx.chain_pos[cur] = pos++;
+            uint32_t nxt = ~0u;
+            for (uint32_t nb : block_adj[cur]) {
+              if (idx.chain_id[nb] == ~0u) {
+                nxt = nb;
+                break;
+              }
+            }
+            if (nxt == ~0u) break;
+            cur = nxt;
+          }
+        }
+        idx.num_chains = num_chains;
+
+        constexpr uint32_t kMaxExactChains = 64;
+        constexpr uint64_t kMaxExactCells = 262144;
+        if (num_chains <= kMaxExactChains &&
+            static_cast<uint64_t>(num_blocks) * num_chains <= kMaxExactCells) {
+          idx.has_exact_chain_reach = true;
+          constexpr uint32_t kInf = ~0u;
+          idx.reach_min.assign(static_cast<size_t>(num_blocks) * num_chains,
+                               kInf);
+          for (uint32_t bu = num_blocks; bu-- > 0;) {
+            uint32_t* row =
+                idx.reach_min.data() + static_cast<size_t>(bu) * num_chains;
+            for (uint32_t bv : block_adj[bu]) {
+              ++g_last_reachability_visits;
+              const uint32_t vc = idx.chain_id[bv];
+              row[vc] = std::min(row[vc], idx.chain_pos[bv]);
+              const uint32_t* vrow =
+                  idx.reach_min.data() + static_cast<size_t>(bv) * num_chains;
+              for (uint32_t c = 0; c < num_chains; ++c)
+                row[c] = std::min(row[c], vrow[c]);
+            }
+          }
+        } else {
+          idx.block_adj = std::move(block_adj);
+          idx.block_rev_adj.resize(num_blocks);
+          for (uint32_t bu = 0; bu < num_blocks; ++bu) {
+            for (uint32_t bv : idx.block_adj[bu])
+              idx.block_rev_adj[bv].push_back(bu);
+          }
+          auto compute_grail_pass = [&](bool reverse_order,
+                                        std::vector<uint32_t>& post,
+                                        std::vector<uint32_t>& min_post) {
+            post.assign(num_blocks, 0);
+            min_post.assign(num_blocks, 0);
+            std::vector<uint8_t> vis(num_blocks, 0);
+            uint32_t p_timer = 0;
+            struct DfsFrame {
+              uint32_t b;
+              size_t edge_idx;
+            };
+            std::vector<DfsFrame> stack;
+            stack.reserve(num_blocks);
+            for (uint32_t root = 0; root < num_blocks; ++root) {
+              if (vis[root]) continue;
+              vis[root] = 1;
+              stack.push_back({root, 0});
+              while (!stack.empty()) {
+                auto& f = stack.back();
+                const uint32_t b = f.b;
+                const auto& out = idx.block_adj[b];
+                if (f.edge_idx < out.size()) {
+                  const size_t pos = reverse_order
+                                         ? (out.size() - 1 - f.edge_idx)
+                                         : f.edge_idx;
+                  ++f.edge_idx;
+                  const uint32_t nb = out[pos];
+                  ++g_last_reachability_visits;
+                  if (!vis[nb]) {
+                    vis[nb] = 1;
+                    stack.push_back({nb, 0});
+                  }
+                } else {
+                  post[b] = ++p_timer;
+                  uint32_t mp = post[b];
+                  for (uint32_t nb : out) mp = std::min(mp, min_post[nb]);
+                  min_post[b] = mp;
+                  stack.pop_back();
+                }
+              }
+            }
+          };
+          compute_grail_pass(false, idx.post1, idx.min_post1);
+          compute_grail_pass(true, idx.post2, idx.min_post2);
+        }
+      }
+
+      const auto u_id_it = idx.pc_to_id.find(from_pc);
+      const auto v_id_it = idx.pc_to_id.find(to_pc);
+      if (u_id_it == idx.pc_to_id.end() || v_id_it == idx.pc_to_id.end())
+        return false;
+      const uint32_t u_id = u_id_it->second;
+      const uint32_t v_id = v_id_it->second;
+      const uint32_t su = idx.scc_id[u_id];
+      const uint32_t sv = idx.scc_id[v_id];
+      if (su == sv) return (u_id != v_id) || (idx.scc_size[su] >= 2u);
+      const uint32_t bu = idx.block_id[su];
+      const uint32_t bv = idx.block_id[sv];
+      if (bu == bv) return idx.block_pos[su] < idx.block_pos[sv];
+      if (bu > bv) return false;
+      if (idx.has_exact_chain_reach) {
+        return idx.reach_min[static_cast<size_t>(bu) * idx.num_chains +
+                             idx.chain_id[bv]] <= idx.chain_pos[bv];
+      }
+      if (idx.chain_id[bu] == idx.chain_id[bv] &&
+          idx.chain_pos[bu] < idx.chain_pos[bv])
+        return true;
+      if (idx.post1[bv] > idx.post1[bu] ||
+          idx.min_post1[bv] < idx.min_post1[bu] ||
+          idx.post2[bv] > idx.post2[bu] ||
+          idx.min_post2[bv] < idx.min_post2[bu])
+        return false;
+
+      if (auto bt_it = idx.bwd_bfs.find(bv); bt_it != idx.bwd_bfs.end()) {
+        if (bt_it->second.visited.count(bu) != 0) return true;
         if (bt_it->second.head >= bt_it->second.queue.size()) return false;
       }
-      auto& by_origin = reachable_from_cache[header];
-      auto [r_it, inserted] = by_origin.try_emplace(from_pc);
-      auto& st = r_it->second;
-      if (inserted) {
-        for (const PcKey& nxt : start_it->second) {
+      auto [f_it, f_ins] = idx.fwd_bfs.try_emplace(bu);
+      auto& st = f_it->second;
+      if (f_ins) {
+        for (uint32_t nxt : idx.block_adj[bu]) {
           ++g_last_reachability_visits;
           if (st.visited.insert(nxt).second) st.queue.push_back(nxt);
         }
       }
-      if (st.visited.count(to_pc) != 0) return true;
+      if (st.visited.count(bv) != 0) return true;
       if (st.head >= st.queue.size()) return false;
-      auto [b_it, b_inserted] = by_target.try_emplace(to_pc);
+      auto [b_it, b_ins] = idx.bwd_bfs.try_emplace(bv);
       auto& bst = b_it->second;
-      if (b_inserted) {
-        for (const PcKey& prev : rev_start_it->second) {
+      if (b_ins) {
+        for (uint32_t prev : idx.block_rev_adj[bv]) {
           ++g_last_reachability_visits;
           if (bst.visited.insert(prev).second) bst.queue.push_back(prev);
         }
       }
-      if (bst.visited.count(from_pc) != 0) return true;
+      if (bst.visited.count(bu) != 0) return true;
       while (st.head < st.queue.size() && bst.head < bst.queue.size()) {
         bool found = false;
         {
-          const PcKey cur = st.queue[st.head++];
-          if (auto cur_it = adj_h->second.find(cur);
-              cur_it != adj_h->second.end()) {
-            for (const PcKey& nxt : cur_it->second) {
-              ++g_last_reachability_visits;
-              if (st.visited.insert(nxt).second) st.queue.push_back(nxt);
-              if (nxt == to_pc || bst.visited.count(nxt) != 0) found = true;
-            }
+          const uint32_t cur = st.queue[st.head++];
+          for (uint32_t nxt : idx.block_adj[cur]) {
+            ++g_last_reachability_visits;
+            if (st.visited.insert(nxt).second) st.queue.push_back(nxt);
+            if (nxt == bv || bst.visited.count(nxt) != 0) found = true;
           }
         }
         if (!found) {
-          const PcKey cur = bst.queue[bst.head++];
-          if (auto cur_it = rev_h->second.find(cur);
-              cur_it != rev_h->second.end()) {
-            for (const PcKey& prev : cur_it->second) {
-              ++g_last_reachability_visits;
-              if (bst.visited.insert(prev).second) bst.queue.push_back(prev);
-              if (prev == from_pc || st.visited.count(prev) != 0) found = true;
-            }
+          const uint32_t cur = bst.queue[bst.head++];
+          for (uint32_t prev : idx.block_rev_adj[cur]) {
+            ++g_last_reachability_visits;
+            if (bst.visited.insert(prev).second) bst.queue.push_back(prev);
+            if (prev == bu || st.visited.count(prev) != 0) found = true;
           }
         }
         if (found) return true;
@@ -502,6 +771,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
           probing_headers.clear();
           seen_exit.clear();
           pass_states.clear();
+          header_seen_or_started.clear();
         }
         continue;
       }
@@ -663,7 +933,10 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
           should_retire =
               !in_any_edge || ps.last_was_exit_guard ||
               inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP ||
-              inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED;
+              ((inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED ||
+                inst.category ==
+                    ROCPROFILER_THREAD_TRACE_DECODER_INST_MESSAGE) &&
+               !next_pc);
         }
         if (should_retire) {
           PendingExit& pe = pending_exits[header];

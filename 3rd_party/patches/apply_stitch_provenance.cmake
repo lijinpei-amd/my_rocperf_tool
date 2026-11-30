@@ -686,8 +686,29 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                                                 const size_t pairs =
                                                     avail >= 2 ? (gfx9_pair_starts[r_end - 1] - gfx9_pair_starts[r_base])
                                                                : 0;
+                                                bool match_ok = (avail - pairs <= b_need && b_need <= avail);
+                                                if (!match_ok && avail >= 1 &&
+                                                    insts.at(end_idx).category == WaveInstCategory::IMMED)
+                                                {
+                                                    const size_t prev_idx = gfx9_tok_idx_of_rank[r_end - 1];
+                                                    if (prev_idx + 1 == end_idx &&
+                                                        insts.at(prev_idx).category == WaveInstCategory::MSG &&
+                                                        insts.at(end_idx).time ==
+                                                            insts.at(prev_idx).time +
+                                                                static_cast<int64_t>(insts.at(prev_idx).duration))
+                                                    {
+                                                        const size_t avail_before = avail - 1;
+                                                        const size_t pairs_before =
+                                                            avail_before >= 2
+                                                                ? (gfx9_pair_starts[r_end - 2] -
+                                                                   gfx9_pair_starts[r_base])
+                                                                : 0;
+                                                        match_ok = (avail_before - pairs_before <= b_need &&
+                                                                    b_need <= avail_before);
+                                                    }
+                                                }
                                                 anchor_resolved = true;
-                                                result = (avail - pairs <= b_need && b_need <= avail);
+                                                result = match_ok;
                                                 it->second = result ? 2 : 1;
                                                 have_result = true;
                                             }
@@ -901,9 +922,104 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                     }
                     else
                     {
-                        it->second = 1;
-                        result = false;
-                        have_result = true;
+                        bool swapped = false;
+                        if (idx + 1 < insts.size() &&
+                            !has_any_explicit_pc(static_cast<int>(idx + 1)) &&
+                            la->line.find(\"s_endpgm\") != 0)
+                        {
+                            auto next_la = gfx9_next_code(la, false);
+                            if (next_la && insts.at(idx + 1).category == la->cat &&
+                                inst2cat == next_la->cat)
+                            {
+                                size_t next_idx = idx + 2;
+                                if (next_la->line.find(\"s_endpgm\") == 0)
+                                {
+                                    while (next_idx < insts.size() &&
+                                           insts.at(next_idx).category == WaveInstCategory::TRAP)
+                                        next_idx++;
+                                    result = next_idx >= insts.size() ||
+                                             insts.at(next_idx).category == WaveInstCategory::WAVE_NOT_FINISHED;
+                                    it->second = result ? 2 : 1;
+                                    have_result = true;
+                                    swapped = true;
+                                }
+                                else if (is_indirect_transfer_line(next_la, inst2cat))
+                                {
+                                    size_t target_idx = next_idx;
+                                    while (target_idx < insts.size() &&
+                                           insts.at(target_idx).category == WaveInstCategory::TRAP)
+                                        target_idx++;
+                                    if (target_idx >= insts.size() ||
+                                        insts.at(target_idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
+                                    {
+                                        it->second = 2;
+                                        result = true;
+                                        have_result = true;
+                                        swapped = true;
+                                    }
+                                    else if (has_any_explicit_pc(static_cast<int>(target_idx)))
+                                    {
+                                        swapped = true;
+                                        if (auto target = explicit_pc_at(static_cast<int>(target_idx)))
+                                        {
+                                            assemblyLinePtr target_la = nullptr;
+                                            try
+                                            {
+                                                target_la = pctranslator->getcode(*target);
+                                            }
+                                            catch (...)
+                                            {
+                                                target_la = nullptr;
+                                            }
+                                            if (!target_la)
+                                            {
+                                                it->second = 2;
+                                                result = true;
+                                                have_result = true;
+                                            }
+                                            else
+                                            {
+                                                frames.push_back(Gfx9Frame{key});
+                                                idx = target_idx;
+                                                la = std::move(target_la);
+                                                check_anchor = false;
+                                                continue;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            it->second = 2;
+                                            result = true;
+                                            have_result = true;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        auto after_la = gfx9_next_code(next_la, false);
+                                        frames.push_back(Gfx9Frame{key});
+                                        idx = next_idx;
+                                        la = std::move(after_la);
+                                        check_anchor = true;
+                                        continue;
+                                    }
+                                }
+                                else
+                                {
+                                    auto after_la = gfx9_next_code(next_la, false);
+                                    frames.push_back(Gfx9Frame{key});
+                                    idx = next_idx;
+                                    la = std::move(after_la);
+                                    check_anchor = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (!swapped)
+                        {
+                            it->second = 1;
+                            result = false;
+                            have_result = true;
+                        }
                     }
                 }
             }

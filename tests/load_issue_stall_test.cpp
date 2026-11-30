@@ -4011,6 +4011,151 @@ TEST_F(
         }
       }
     }
+
+    // (w) Gfx9 barrier lookahead must preserve barrier pairs when an explicit
+    //     PC anchor identifies a barrier's exit IMMED token (e.g. BWBB with
+    //     anchor on idx 3 -> 0, 4, 8, 8, 12, 16), and mirror main-stitcher
+    //     adjacent-token swap recovery (SALU/VALU arriving in reverse order).
+    {
+      struct Gfx9InlineSvc : ICodeServicer {
+        std::vector<std::string> code;
+        assemblyLine GetInstruction(pcinfo_t pc, int gfx) override {
+          assemblyLine r;
+          r.addr = pc;
+          r.line = code.at(pc.address / 4);
+          r.cat = Trie::inst_type(r.line, gfx);
+          r.next = {pc.address + 4, pc.code_object_id};
+          return r;
+        }
+      };
+
+      // Explicit PC on barrier exit IMMED across unique-alignment B/W matrix.
+      {
+        auto noop_cb = [](rocprofiler_thread_trace_decoder_record_type_t, void*,
+                          uint64_t, void*) {
+          return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+        };
+        struct Pattern {
+          std::vector<std::pair<WaveInstCategory, int>> stream;
+        };
+        for (int n = 1; n <= 5; ++n) {
+          for (int mask = 1; mask < (1 << n); ++mask) {
+            auto svc = std::make_shared<Gfx9InlineSvc>();
+            for (int i = 0; i < n; ++i) {
+              svc->code.push_back((mask & (1 << i)) ? "s_barrier"
+                                                    : "s_waitcnt vmcnt(0)");
+            }
+            svc->code.push_back("s_endpgm");
+            std::vector<Pattern> pats;
+            std::function<void(int, Pattern)> build = [&](int i, Pattern pat) {
+              auto& v = pat.stream;
+              if (i == n) {
+                v.emplace_back(WaveInstCategory::IMMED, i);
+                pats.push_back(pat);
+                return;
+              }
+              if (mask & (1 << i)) {
+                v.emplace_back(WaveInstCategory::MSG, i);
+                build(i + 1, pat);
+                v.emplace_back(WaveInstCategory::IMMED, i);
+                build(i + 1, pat);
+                v.pop_back();
+                v.pop_back();
+              }
+              v.emplace_back(WaveInstCategory::IMMED, i);
+              build(i + 1, pat);
+            };
+            build(0, {});
+            for (int anchoring = -1; anchoring < 2 * n; ++anchoring) {
+              for (const auto& p : pats) {
+                if (anchoring >= static_cast<int>(p.stream.size())) continue;
+                int matches = 0;
+                for (const auto& c : pats) {
+                  if (c.stream.size() != p.stream.size()) continue;
+                  bool ok = true;
+                  for (int j = 0; j < static_cast<int>(p.stream.size()) && ok;
+                       ++j) {
+                    ok = c.stream[j].first == p.stream[j].first &&
+                         (j != anchoring ||
+                          c.stream[j].second == p.stream[j].second);
+                  }
+                  matches += ok ? 1 : 0;
+                  if (matches > 1) break;
+                }
+                if (matches != 1) continue;
+                Stitcher stitcher(svc, noop_cb, nullptr);
+                stitcher.setgfxip(9);
+                WaveDataInternal w(0, 0, 0, 0, {0, 1}, false);
+                w.bIsComplete = true;
+                for (int j = 0; j < static_cast<int>(p.stream.size()); ++j) {
+                  w.instructions.emplace_back(4 * j, p.stream[j].first, 4, 0);
+                  if (anchoring == j) {
+                    w.pc_infos.emplace_back(
+                        j,
+                        pcinfo_t{4u * static_cast<uint64_t>(p.stream[j].second),
+                                 1});
+                  }
+                }
+                w.end_time = 4 * static_cast<int64_t>(w.instructions.size());
+                stitcher.stitch(w);
+                ASSERT_EQ(w.instructions.size(), p.stream.size());
+                for (size_t j = 0; j < p.stream.size(); ++j) {
+                  EXPECT_EQ(w.instructions[j].pc.code_object_id, 1u);
+                  EXPECT_EQ(w.instructions[j].pc.address,
+                            4u * static_cast<uint64_t>(p.stream[j].second));
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Adjacent SALU/VALU swap recovery during gfx9 barrier lookahead.
+      for (bool single : {false, true}) {
+        for (bool reverse : {false, true}) {
+          SCOPED_TRACE(
+              (single ? std::string("single-") : std::string("paired-")) +
+              (reverse ? "reversed" : "ordered"));
+          auto svc = std::make_shared<Gfx9InlineSvc>();
+          svc->code = {"s_barrier", "s_waitcnt vmcnt(0)",
+                       "s_add_u32 s0, s1, s2", "v_add_u32 v0, v1, v2",
+                       "s_endpgm"};
+          int info_count = 0;
+          auto info_cb = [](rocprofiler_thread_trace_decoder_record_type_t t,
+                            void*, uint64_t, void* userdata) {
+            if (t == ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO)
+              ++(*static_cast<int*>(userdata));
+            return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+          };
+          Stitcher stitcher(svc, info_cb, &info_count);
+          stitcher.setgfxip(9);
+          WaveDataInternal w(0, 0, 0, 0, {0, 1}, false);
+          w.bIsComplete = true;
+          int t = 0;
+          auto emit = [&](WaveInstCategory cat) {
+            w.instructions.emplace_back(t, cat, 4, 0);
+            t += 4;
+          };
+          emit(WaveInstCategory::MSG);
+          if (!single) emit(WaveInstCategory::IMMED);
+          emit(WaveInstCategory::IMMED);
+          emit(reverse ? WaveInstCategory::VALU : WaveInstCategory::SALU);
+          emit(reverse ? WaveInstCategory::SALU : WaveInstCategory::VALU);
+          emit(WaveInstCategory::IMMED);
+          w.end_time = t;
+          stitcher.stitch(w);
+          EXPECT_EQ(info_count, 0);
+          std::vector<uint64_t> expected =
+              single ? std::vector<uint64_t>{0u, 4u, 8u, 12u, 16u}
+                     : std::vector<uint64_t>{0u, 0u, 4u, 8u, 12u, 16u};
+          ASSERT_EQ(w.instructions.size(), expected.size());
+          for (size_t j = 0; j < expected.size(); ++j) {
+            EXPECT_EQ(w.instructions[j].pc.code_object_id, 1u);
+            EXPECT_EQ(w.instructions[j].pc.address, expected[j]);
+          }
+        }
+      }
+    }
   }
 
   // 9. Gfx9 record swap must not swap across an explicitly anchored next record
