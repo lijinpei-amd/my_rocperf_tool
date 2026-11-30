@@ -2406,14 +2406,15 @@ TEST(
   constexpr uint64_t kHeader = 0x100;
   constexpr uint64_t kOuterGuard = 0x138;
 
-  for (int mode : {0, 1, 2, 3}) {
+  for (int mode : {0, 1, 2, 3, 4}) {
     // 0: direct 0x11c -> 0x138 (standard latches 0x128/0x12c)
     // 1: different branch 0x124 -> 0x138 (standard latches 0x128/0x12c)
     // 2: cold trampoline 0x124 -> 0x130 -> 0x138 (standard latches 0x128/0x12c)
-    // 3: direct 0x11c -> 0x138 (inverted out-of-line inner 0x12c > outer 0x128)
+    // 3: different branch 0x124 -> 0x138 (inverted outer 0x110 < inner 0x128)
+    // 4: direct 0x11c -> 0x138 (inverted outer 0x110 < inner 0x128)
     SCOPED_TRACE(mode);
-    const uint64_t kInnerLatch = mode == 3 ? 0x12c : 0x128;
-    const uint64_t kOuterLatch = mode == 3 ? 0x128 : 0x12c;
+    const uint64_t kInnerLatch = 0x128;
+    const uint64_t kOuterLatch = (mode >= 3) ? 0x110 : 0x12c;
     const BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
     const BackEdge kOuter{kCodeObject, kOuterLatch, kHeader};
 
@@ -2452,7 +2453,7 @@ TEST(
     add(0x100, kSalu);
     add(0x104, kJump);
     add(0x118, kSalu);
-    if (mode == 0 || mode == 3) {
+    if (mode == 0 || mode == 4) {
       add(0x11c, kJump);
     } else {
       add(0x11c, kNext);
