@@ -85,6 +85,11 @@ inline void notify_stitch_required_failure(pcinfo_t pc)
         g_my_rocperf_tool_stitch_observer.on_required_failure(
             pc, g_my_rocperf_tool_stitch_observer.userdata);
 }
+
+inline bool is_skipped_category(InstCategory cat)
+{
+    return cat == InstCategory::DONT_KNOW || cat == InstCategory::SKIP;
+}
 }  // namespace")
   _apply_unique_replace(_src "${_old_1}" "${_new_1}" "observer-registration")
 
@@ -191,6 +196,27 @@ inline void notify_stitch_required_failure(pcinfo_t pc)
 
     barrier_list_t barrier_gap{};
 
+    auto pair_gfx9_barrier_second_token = [&](int first_cat, int next_idx, pcinfo_t barrier_pc) -> bool
+    {
+        if (first_cat != WaveInstCategory::MSG) return false;
+        if (next_idx >= static_cast<int>(insts.size())) return false;
+        if (insts.at(next_idx).category != WaveInstCategory::IMMED) return false;
+        if (bValid(insts.at(next_idx).pc) &&
+            (insts.at(next_idx).pc.code_object_id != barrier_pc.code_object_id ||
+             insts.at(next_idx).pc.address != barrier_pc.address))
+            return false;
+        for (size_t k = pc_info_index; k < wave.pc_infos.size(); ++k)
+        {
+            if (wave.pc_infos.at(k).first > next_idx) break;
+            if (wave.pc_infos.at(k).first == next_idx &&
+                (wave.pc_infos.at(k).second.code_object_id != barrier_pc.code_object_id ||
+                 wave.pc_infos.at(k).second.address != barrier_pc.address))
+                return false;
+        }
+        insts.at(next_idx).pc = barrier_pc;
+        return true;
+    };
+
     while (inst_index < insts.size() && num_failed_stitches < MAX_FAILED_STTICHES)
     {
         while (pc_info_index < wave.pc_infos.size() && wave.pc_infos.at(pc_info_index).first <= inst_index)
@@ -242,7 +268,7 @@ inline void notify_stitch_required_failure(pcinfo_t pc)
                 line = pctranslator->getcode(inst.pc);
                 if (line) try
                     {
-                        while (line && bValid(line->next) && line->cat == InstCategory::SKIP)
+                        while (line && bValid(line->next) && is_skipped_category(line->cat))
                         {
                             inst.pc = line->next;
                             try
@@ -257,12 +283,9 @@ inline void notify_stitch_required_failure(pcinfo_t pc)
                         }
 
                         // Edge case: First instruction is s_barrier
-                        if (line->cat == InstCategory::GFX9_BARRIER &&
-                            inst.category == WaveInstCategory::MSG &&
-                            inst_index < insts.size() &&
-                            insts.at(inst_index).category == WaveInstCategory::IMMED)
+                        if (gfxip == 9 && line->cat == InstCategory::GFX9_BARRIER &&
+                            pair_gfx9_barrier_second_token(inst.category, inst_index, inst.pc))
                         {
-                            insts.at(inst_index).pc = inst.pc;
                             inst_index++;
                         }
 
@@ -325,8 +348,13 @@ inline void notify_stitch_required_failure(pcinfo_t pc)
         }")
   _apply_unique_replace(_src "${_old_2}" "${_new_2}" "stitchWave-lookup-sites")
 
-  # Hunk 3: Clear discarded sequential next_failed_pc when taken branch
-  # overwrites next, and report required jump target failure if jump() throws.
+  # Hunk 3: Share skip-category check on the sequential path, clear discarded
+  # sequential next_failed_pc when taken branch overwrites next, and report
+  # required jump target failure if jump() throws.
+  set(_old_3a "        if (line->cat == InstCategory::DONT_KNOW || line->cat == InstCategory::SKIP) continue;")
+  set(_new_3a "        if (is_skipped_category(line->cat)) continue;")
+  _apply_unique_replace(_src "${_old_3a}" "${_new_3a}" "stitchWave-seq-skip")
+
   set(_old_3 "        else if (line->cat == InstCategory::BRANCH)
         {
             if (inst.category != WaveInstCategory::JUMP) break;
@@ -347,6 +375,34 @@ inline void notify_stitch_required_failure(pcinfo_t pc)
             }
         }")
   _apply_unique_replace(_src "${_old_3}" "${_new_3}" "stitchWave-branch-jump")
+
+  # Hunk 3b: Use the same explicit-PC-safe gfx9 barrier pairing check on the
+  # sequential path so an unpaired MSG does not consume the following record
+  # and an explicit PC on the following IMMED is never overwritten.
+  set(_old_3b "        else if (gfxip == 9 && line->cat == InstCategory::GFX9_BARRIER)
+        {
+            // GFX9 Barriers can emit 2 tokens: MSG for entry and IMMED for exit.
+            if (inst.category == WaveInstCategory::MSG)
+            {
+                inst_index++;
+                if (inst_index < insts.size() && insts.at(inst_index).category == WaveInstCategory::IMMED)
+                    insts.at(inst_index).pc = line->addr;
+            }
+            else
+                bMatched = inst.category == WaveInstCategory::IMMED;
+        }")
+  set(_new_3b "        else if (gfxip == 9 && line->cat == InstCategory::GFX9_BARRIER)
+        {
+            // GFX9 Barriers can emit 2 tokens: MSG for entry and IMMED for exit.
+            if (inst.category == WaveInstCategory::MSG)
+            {
+                if (pair_gfx9_barrier_second_token(inst.category, inst_index + 1, line->addr))
+                    inst_index++;
+            }
+            else
+                bMatched = inst.category == WaveInstCategory::IMMED;
+        }")
+  _apply_unique_replace(_src "${_old_3b}" "${_new_3b}" "stitchWave-seq-barrier")
 
   # Hunk 4: Reuse the already-fetched successor `next` for gfx9 swap matching
   # instead of calling try_match_swapped() (which re-fetches line->next uncaught

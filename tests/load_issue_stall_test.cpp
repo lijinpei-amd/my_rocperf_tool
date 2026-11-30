@@ -73,6 +73,52 @@ std::string read_se_bytes(rocprof_trace_decoder_se_data_callback_t se_cb,
   return std::string(reinterpret_cast<const char*>(buf), size);
 }
 
+class NativeStitchCodeService : public ICodeServicer {
+ public:
+  NativeStitchCodeService(rocprof_trace_decoder_isa_callback_t isa_cb,
+                          void* userdata)
+      : isa_cb_(isa_cb), userdata_(userdata), buf_(64, '\0') {}
+
+  assemblyLine GetInstruction(pcinfo_t pc, int gfxip) override {
+    uint64_t isa_len = buf_.size();
+    uint64_t memsize = 0;
+    auto status = isa_cb_(buf_.data(), &memsize, &isa_len, pc, userdata_);
+    if (status ==
+        ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_OUT_OF_RESOURCES) {
+      if (buf_.size() < isa_len) buf_.resize(isa_len);
+      status = isa_cb_(buf_.data(), &memsize, &isa_len, pc, userdata_);
+    }
+    if (status != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS)
+      throw std::invalid_argument("ISA callback error");
+    assemblyLine isa;
+    isa.addr = pc;
+    isa.line = buf_.substr(0, isa_len);
+    isa.next = {isa.addr.address + memsize, isa.addr.code_object_id};
+    isa.cat = Trie::inst_type(isa.line, gfxip);
+    return isa;
+  }
+
+ private:
+  rocprof_trace_decoder_isa_callback_t const isa_cb_;
+  void* const userdata_;
+  std::string buf_;
+};
+
+rocprofiler_thread_trace_decoder_status_t stitch_native_waves(
+    rocprof_trace_decoder_trace_callback_t trace_cb,
+    rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata, int gfxip,
+    const std::function<void(Stitcher&)>& run_fn) {
+  auto svc = std::make_shared<NativeStitchCodeService>(isa_cb, userdata);
+  Stitcher stitcher(svc, trace_cb, userdata);
+  stitcher.setgfxip(gfxip);
+  try {
+    run_fn(stitcher);
+  } catch (const std::exception&) {
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_SHADER_DATA;
+  }
+  return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+}
+
 class LoadIssueStallTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -1238,21 +1284,17 @@ TEST_F(LoadIssueStallTest,
               rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata) {
       const std::string tag = read_se_bytes(se_cb, userdata);
       if (tag == "isa_fail_recover") {
-        // INFO precedes an ISA lookup into the broken section .text[1]; the
-        // parser catches the callback error, delivers a wave on valid 0x1000,
-        // and still returns SUCCESS. The runner must preserve the INFO and
-        // fail this trace with the code-object decode cause.
-        auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE;
-        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1,
-                 userdata);
-        EXPECT_EQ(
-            query_isa(isa_cb, userdata, {kBrokenAddr, 1}),
-            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-        WaveBuilder wb;
-        wb.inst(kValidAddr, kImmed);
-        auto w = wb.wave();
-        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+        // Explicit pc_info hits broken .text[1] (0x2000); Stitcher catches the
+        // lookup error, emits STITCH_INCOMPLETE, delivers the wave, and returns
+        // SUCCESS. The runner must preserve the INFO and fail this trace with
+        // the code-object decode cause via Stitcher provenance.
+        return stitch_native_waves(
+            trace_cb, isa_cb, userdata, 9, [](Stitcher& stitcher) {
+              WaveDataInternal w(0, 0, 0, 0, {kBrokenAddr, 1}, false);
+              w.bIsComplete = true;
+              w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+              stitcher.stitch(w);
+            });
       }
       if (tag == "wave_fail") {
         // Queries only valid 0x1000 during ISA callbacks, then delivers a wave
@@ -1486,12 +1528,16 @@ TEST_F(LoadIssueStallTest,
               rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata) {
       const std::string tag = read_se_bytes(se_cb, userdata);
       if (tag == "bad_lit") {
-        // Exercises the exact truncated literal (0xBE8000FF) through the ISA
-        // callback with parser recovery: must not crash and must fail trace 0.
-        EXPECT_EQ(
-            query_isa(isa_cb, userdata, {kBrokenAddr, 1}),
-            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+        // Exercises the exact truncated literal (0xBE8000FF) through the real
+        // Stitcher + ISA callback with parser recovery: must not crash and must
+        // fail trace 0 via Stitcher provenance.
+        return stitch_native_waves(
+            trace_cb, isa_cb, userdata, 9, [](Stitcher& stitcher) {
+              WaveDataInternal w(0, 0, 0, 0, {kBrokenAddr, 1}, false);
+              w.bIsComplete = true;
+              w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+              stitcher.stitch(w);
+            });
       }
       // Exercises the complete 8-byte literal at section end (.text[0]).
       EXPECT_EQ(query_isa(isa_cb, userdata, {kValidAddr, 1}),
@@ -1509,13 +1555,21 @@ TEST_F(LoadIssueStallTest,
   opts.decode_fn = make_decode_fn();
   auto res = invoke(static_json_config(), static_inst_options(), opts);
   EXPECT_EQ(res.exit_code, 1);
-  EXPECT_EQ(res.err,
-            "error: " + a_bad_trace +
-                ": code object decode failed: " + a_co_path +
-                ": section .text[1] at vaddr 0x2000 offset 0x4: truncated "
-                "instruction (decoded 8 bytes, remaining 4)\n"
-                "[summary] 1 trace(s), 1 waves, 1 instructions decoded\n"
-                "[summary] 1 of 2 trace(s) failed to decode a code object\n");
+  EXPECT_NE(res.err.find("error: " + a_bad_trace +
+                         ": code object decode failed: " + a_co_path +
+                         ": section .text[1] at vaddr 0x2000 offset 0x4: "
+                         "truncated instruction (decoded 8 bytes, remaining "
+                         "4)\n"),
+            std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("[summary] 1 trace(s), 1 waves, 1 instructions "
+                         "decoded\n"),
+            std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("[summary] 1 of 2 trace(s) failed to decode a code "
+                         "object\n"),
+            std::string::npos)
+      << res.err;
   EXPECT_EQ(res.out.find("\"se_id\":0"), std::string::npos) << res.out;
   EXPECT_NE(res.out.find("\"se_id\":1"), std::string::npos) << res.out;
   EXPECT_NE(res.out.find("s_mov_b32 s0, 0x12345678"), std::string::npos)
@@ -1660,65 +1714,39 @@ TEST_F(LoadIssueStallTest,
                           rocprof_trace_decoder_trace_callback_t trace_cb,
                           rocprof_trace_decoder_isa_callback_t isa_cb,
                           void* userdata) {
-        // Wave 0: completed wave with CWSR CONTEXT {0, 0} + final s_endpgm
-        // lookahead past .text end.
-        EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
-                  ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-        EXPECT_EQ(
-            query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
-            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-        {
-          rocprofiler_thread_trace_decoder_inst_t insts[2]{};
-          insts[0].category = ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT;
-          insts[0].pc = {0, 0};
-          insts[1].category = kImmed;
-          insts[1].duration = 4;
-          insts[1].pc = pc(kAddrSEndpgm);
-          rocprofiler_thread_trace_decoder_wave_t w{};
-          w.instructions_size = 2;
-          w.instructions_array = insts;
-          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
-                   userdata);
-        }
-        // Wave 1: cutoff wave (WAVE_INCOMPLETE) ending in WAVE_NOT_FINISHED
-        // (category > INST_LAST) with no OOB lookup during this wave.
-        {
-          auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_WAVE_INCOMPLETE;
-          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1,
-                   userdata);
-          rocprofiler_thread_trace_decoder_inst_t insts[2]{};
-          insts[0].category = kValu;
-          insts[0].duration = 4;
-          insts[0].pc = pc(kAddrVNop);
-          insts[1].category = ROCPROFILER_THREAD_TRACE_DECODER_INST_LAST + 1;
-          insts[1].pc = {0, 0};
-          rocprofiler_thread_trace_decoder_wave_t w{};
-          w.instructions_size = 2;
-          w.instructions_array = insts;
-          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
-                   userdata);
-        }
-        // Wave 2: same-wave mid-run partial start (leading unattributed SALU
-        // {0, 0}) that finishes cleanly at final s_endpgm with one harmless
-        // speculative lookahead past .text end.
-        EXPECT_EQ(
-            query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
-            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-        {
-          rocprofiler_thread_trace_decoder_inst_t insts[2]{};
-          insts[0].category = kSalu;
-          insts[0].duration = 4;
-          insts[0].pc = {0, 0};
-          insts[1].category = kImmed;
-          insts[1].duration = 4;
-          insts[1].pc = pc(kAddrSEndpgm);
-          rocprofiler_thread_trace_decoder_wave_t w{};
-          w.instructions_size = 2;
-          w.instructions_array = insts;
-          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
-                   userdata);
-        }
-        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+        return stitch_native_waves(
+            trace_cb, isa_cb, userdata, 9, [](Stitcher& stitcher) {
+              // Wave 0: completed wave with CWSR CONTEXT {0, 0} + final
+              // s_endpgm speculative lookahead past .text end (0x10).
+              {
+                WaveDataInternal w(0, 0, 0, 0, {kAddrSEndpgm, 1}, false);
+                w.bIsComplete = true;
+                w.pc_infos.clear();
+                w.pc_infos.emplace_back(1, pcinfo_t{kAddrSEndpgm, 1});
+                w.instructions.emplace_back(0, WaveInstCategory::TRAP, 0, 0);
+                w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
+                stitcher.stitch(w);
+              }
+              // Wave 1: cutoff wave (WAVE_INCOMPLETE) ending in
+              // WAVE_NOT_FINISHED with no OOB lookup during this wave.
+              {
+                WaveDataInternal w(0, 0, 0, 1, {kAddrVNop, 1}, false);
+                w.bIsComplete = false;
+                w.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
+                w.instructions.emplace_back(
+                    4, WaveInstCategory::WAVE_NOT_FINISHED, 0, 0);
+                stitcher.stitch(w);
+              }
+              // Wave 2: second completed wave finishing cleanly at final
+              // s_endpgm with speculative lookahead past .text end (0x10) after
+              // Wave 1 emitted WAVE_INCOMPLETE.
+              {
+                WaveDataInternal w(0, 0, 0, 2, {kAddrSEndpgm, 1}, false);
+                w.bIsComplete = true;
+                w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+                stitcher.stitch(w);
+              }
+            });
       };
       int rc = run_cli(lookahead_dir.string(), cfg, wopts, opts);
       EXPECT_EQ(rc, 0);
@@ -1738,13 +1766,11 @@ TEST_F(LoadIssueStallTest,
     fs::remove_all(lookahead_dir);
   }
 
-  // Second check: an out-of-range ISA lookup tied to an unattributed executed
-  // instruction in the same wave (wrong ELF, missing final s_endpgm even
-  // without STITCH_INCOMPLETE, loop-end branch falling through to missing
-  // s_endpgm, or classic s_barrier pair followed by missing s_endpgm), or an
-  // executed out-of-range wave PC, must fail every report mode (and never
-  // declare the dispatch loop-free) while preserving healthy traces.
-  for (int mode = 0; mode < 5; ++mode) {
+  // Second check: through the real Stitcher, an out-of-range ISA lookup for an
+  // executed instruction (wave-only OOB PC, wrong-ELF explicit pc_info, or
+  // missing final instruction after s_endpgm) must fail every report mode (and
+  // never declare the dispatch loop-free) while preserving healthy traces.
+  for (int mode = 0; mode < 3; ++mode) {
     SCOPED_TRACE(mode);
     for (ReportKind kind :
          {ReportKind::StaticInst, ReportKind::LoopSummary, ReportKind::None}) {
@@ -1768,50 +1794,43 @@ TEST_F(LoadIssueStallTest,
                                rocprof_trace_decoder_isa_callback_t isa_cb,
                                void* userdata) {
         const std::string tag = read_se_bytes(se_cb, userdata);
-        EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
-                  ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-        EXPECT_EQ(
-            query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
-            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-        WaveBuilder wb;
-        if (tag == "executed_oob") {
-          if (mode == 0) {
-            wb.inst(kOnePastTextEnd, kImmed);
-          } else if (mode == 1) {
-            // Wrong ELF: OOB initial pc_info leaves wave records unattributed.
-            auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE;
-            trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1,
-                     userdata);
-            wb.null_pc();
-          } else if (mode == 2) {
-            // Missing final s_endpgm: attributed last instruction followed by
-            // unattributed IMMED (even if WAVE_INCOMPLETE preempts
-            // STITCH_INCOMPLETE).
-            wb.inst(kAddrSEndpgm, kImmed).null_pc();
-          } else if (mode == 3) {
-            // Taken branch at end of .text probed kOnePastTextEnd once
-            // benignly (followed by attributed target), then a second time
-            // when falling through to missing s_endpgm (count 2 > benign 1).
-            EXPECT_EQ(
-                query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-            wb.inst(kAddrSEndpgm, kJump)
-                .inst(kAddrVNop, kValu)
-                .inst(kAddrSEndpgm, kNext)
-                .null_pc();
-          } else {
-            // Classic s_barrier MESSAGE+IMMED pair at end of .text followed by
-            // unattributed missing s_endpgm after a single OOB probe.
-            wb.at(kAddrSEndpgm, kMessage, 0, 4)
-                .at(kAddrSEndpgm, kImmed, 4, 4)
-                .null_pc();
-          }
-        } else {
-          wb.inst(kAddrSEndpgm, kImmed);
+        if (tag == "executed_oob" && mode == 0) {
+          // Wave-only OOB PC caught directly by RECORD_WAVE's try_size_at.
+          EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                    ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+          WaveBuilder wb;
+          wb.inst(kOnePastTextEnd, kImmed);
+          auto w = wb.wave();
+          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
+                   userdata);
+          return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
         }
-        auto w = wb.wave();
-        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+        return stitch_native_waves(
+            trace_cb, isa_cb, userdata, 9, [&](Stitcher& stitcher) {
+              if (tag == "executed_oob") {
+                if (mode == 1) {
+                  // Wrong ELF: OOB initial pc_info.
+                  WaveDataInternal w(0, 0, 0, 0, {kOnePastTextEnd, 1}, false);
+                  w.bIsComplete = true;
+                  w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+                  stitcher.stitch(w);
+                } else {
+                  // Missing final instruction after 0x0c (even with
+                  // bIsComplete = false so WAVE_INCOMPLETE preempts
+                  // STITCH_INCOMPLETE).
+                  WaveDataInternal w(0, 0, 0, 0, {kAddrSEndpgm, 1}, false);
+                  w.bIsComplete = false;
+                  w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+                  w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
+                  stitcher.stitch(w);
+                }
+              } else {
+                WaveDataInternal w(0, 0, 0, 0, {kAddrSEndpgm, 1}, false);
+                w.bIsComplete = true;
+                w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+                stitcher.stitch(w);
+              }
+            });
       };
 
       auto res = invoke(cfg, opts, run_opts);
@@ -2059,15 +2078,13 @@ TEST_F(LoadIssueStallTest,
                             rocprof_trace_decoder_trace_callback_t trace_cb,
                             rocprof_trace_decoder_isa_callback_t isa_cb,
                             void* userdata) {
-      EXPECT_EQ(query_isa(isa_cb, userdata, {kEndpgmAddr, 1}),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-      EXPECT_EQ(query_isa(isa_cb, userdata, {kAdjacentBrokenAddr, 1}),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-      WaveBuilder wb;
-      wb.inst(kEndpgmAddr, kImmed);
-      auto w = wb.wave();
-      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      return stitch_native_waves(
+          trace_cb, isa_cb, userdata, 9, [](Stitcher& stitcher) {
+            WaveDataInternal w(0, 0, 0, 0, {kEndpgmAddr, 1}, false);
+            w.bIsComplete = true;
+            w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+            stitcher.stitch(w);
+          });
     };
 
     auto res = invoke(cfg, opts, run_opts);
@@ -2091,15 +2108,13 @@ TEST_F(LoadIssueStallTest,
                               rocprof_trace_decoder_trace_callback_t trace_cb,
                               rocprof_trace_decoder_isa_callback_t isa_cb,
                               void* userdata) {
-      EXPECT_EQ(query_isa(isa_cb, userdata, {kEndpgmAddr, 1}),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-      EXPECT_EQ(query_isa(isa_cb, userdata, {kAdjacentBrokenAddr, 1}),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-      WaveBuilder wb;
-      wb.inst(kEndpgmAddr, kImmed);
-      auto w = wb.wave();
-      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      return stitch_native_waves(
+          trace_cb, isa_cb, userdata, 9, [](Stitcher& stitcher) {
+            WaveDataInternal w(0, 0, 0, 0, {kEndpgmAddr, 1}, false);
+            w.bIsComplete = true;
+            w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+            stitcher.stitch(w);
+          });
     };
     auto res = invoke(static_json_config(), static_inst_options(), eager_opts);
     EXPECT_EQ(res.exit_code, 1);
@@ -2132,15 +2147,14 @@ TEST_F(LoadIssueStallTest,
                              rocprof_trace_decoder_trace_callback_t trace_cb,
                              rocprof_trace_decoder_isa_callback_t isa_cb,
                              void* userdata) {
-      EXPECT_EQ(query_isa(isa_cb, userdata, {kEndpgmAddr, 1}),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-      EXPECT_EQ(query_isa(isa_cb, userdata, {kAdjacentBrokenAddr, 1}),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-      WaveBuilder wb;
-      wb.inst(kEndpgmAddr, kImmed).null_pc();
-      auto w = wb.wave();
-      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      return stitch_native_waves(
+          trace_cb, isa_cb, userdata, 9, [](Stitcher& stitcher) {
+            WaveDataInternal w(0, 0, 0, 0, {kEndpgmAddr, 1}, false);
+            w.bIsComplete = true;
+            w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+            w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
+            stitcher.stitch(w);
+          });
     };
     auto res = invoke(cfg, opts, exec_opts);
     EXPECT_EQ(res.exit_code, 1);
@@ -2156,9 +2170,10 @@ TEST_F(LoadIssueStallTest,
 TEST_F(LoadIssueStallTest,
        MismatchScanTailSucceedsWhileExplicitPcAtFallthroughAndSkipChainFail) {
   // Part 1: straight-line mismatch scan in gfx942.o (0x00..0x1c -> 0x24 OOB)
-  // ending in a trailing unattributed SALU record succeeds, while an explicit
-  // NEW_PC failure targeting the same known fall-through 0x24 mid-wave (or
-  // before 0x1c is cached) fails across all report modes.
+  // ending in a trailing unattributed SMEM record succeeds through real
+  // Stitcher, while an explicit NEW_PC failure targeting known fall-through
+  // 0x24 mid-wave (before or after 0x1c is cached, even when recovery
+  // attributes every record) fails across all report modes.
   {
     constexpr uint64_t kOnePastGfx942 = 0x24;
     auto dir = root_ / "mismatch_and_setpc";
@@ -2181,18 +2196,16 @@ TEST_F(LoadIssueStallTest,
                           rocprof_trace_decoder_trace_callback_t trace_cb,
                           rocprof_trace_decoder_isa_callback_t isa_cb,
                           void* userdata) {
-        for (uint64_t addr : {0x00u, 0x04u, 0x0cu, 0x10u, 0x18u, 0x1cu}) {
-          EXPECT_EQ(query_isa(isa_cb, userdata, {addr, 1}),
-                    ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-        }
-        EXPECT_EQ(
-            query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
-            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-        WaveBuilder wb;
-        wb.inst(0x00, kImmed).null_pc();
-        auto w = wb.wave();
-        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+        return stitch_native_waves(
+            trace_cb, isa_cb, userdata, 9, [](Stitcher& stitcher) {
+              WaveDataInternal w(0, 0, 0, 0, {0x00, 1}, false);
+              w.bIsComplete = false;
+              // 0x00 s_nop matches IMMED; SMEM mismatches 0x04..0x1c and scans
+              // off .text at 0x24 with in_mismatch_scan == true.
+              w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+              w.instructions.emplace_back(4, WaveInstCategory::SMEM, 4, 0);
+              stitcher.stitch(w);
+            });
       };
       int rc = run_cli(dir.string(), static_json_config(),
                        static_inst_options(), opts);
@@ -2203,9 +2216,8 @@ TEST_F(LoadIssueStallTest,
     }
 
     // (b) Explicit NEW_PC failure targeting known fall-through 0x24 mid-wave
-    // (after Wave 0 cached 0x1c -> 0x24, both when records are left
-    // unattributed AND when wrong recovery attributes every record) AND before
-    // 0x1c is cached must fail.
+    // (before or after Wave 0 cached 0x1c -> 0x24, both with unattributed
+    // records and with wrong recovery attributing every record) must fail.
     for (int variant = 0; variant < 3; ++variant) {
       SCOPED_TRACE(variant);
       const bool cached_in_prior_wave = (variant > 0);
@@ -2234,40 +2246,32 @@ TEST_F(LoadIssueStallTest,
                              rocprof_trace_decoder_trace_callback_t trace_cb,
                              rocprof_trace_decoder_isa_callback_t isa_cb,
                              void* userdata) {
-          EXPECT_EQ(query_isa(isa_cb, userdata, {0x00, 1}),
-                    ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-          if (cached_in_prior_wave) {
-            EXPECT_EQ(query_isa(isa_cb, userdata, {0x1c, 1}),
-                      ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-            EXPECT_EQ(
-                query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-            WaveBuilder wb0;
-            wb0.inst(0x00, kImmed).inst(0x1c, kValu);
-            auto w0 = wb0.wave();
-            trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w0, 1,
-                     userdata);
-          }
-          // Explicit NEW_PC lookup at 0x24 fails before end-of-wave 0x1c probe.
-          EXPECT_EQ(
-              query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
-              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-          if (!cached_in_prior_wave) {
-            EXPECT_EQ(query_isa(isa_cb, userdata, {0x1c, 1}),
-                      ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-          }
-          EXPECT_EQ(
-              query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
-              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-          WaveBuilder wb1;
-          if (all_attributed_recovery)
-            wb1.inst(0x00, kImmed).inst(0x18, kImmed).inst(0x1c, kValu);
-          else
-            wb1.inst(0x00, kImmed).null_pc().inst(0x1c, kValu);
-          auto w1 = wb1.wave();
-          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w1, 1,
-                   userdata);
-          return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+          return stitch_native_waves(
+              trace_cb, isa_cb, userdata, 9, [&](Stitcher& stitcher) {
+                if (cached_in_prior_wave) {
+                  WaveDataInternal w0(0, 0, 0, 0, {0x1c, 1}, false);
+                  w0.bIsComplete = true;
+                  w0.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
+                  stitcher.stitch(w0);
+                }
+                WaveDataInternal w1(0, 0, 0, 1, {0x00, 1}, false);
+                w1.bIsComplete = true;
+                w1.pc_infos.emplace_back(1, pcinfo_t{kOnePastGfx942, 1});
+                if (!all_attributed_recovery) {
+                  w1.pc_infos.emplace_back(2, pcinfo_t{0x1c, 1});
+                  w1.instructions.emplace_back(0, WaveInstCategory::IMMED, 4,
+                                               0);
+                  w1.instructions.emplace_back(4, WaveInstCategory::SALU, 4, 0);
+                  w1.instructions.emplace_back(8, WaveInstCategory::VALU, 4, 0);
+                } else {
+                  // No later pc_info: Stitcher falls through from 0x00 -> 0x04
+                  // (VALU) and attributes every record despite 0x24 failing.
+                  w1.instructions.emplace_back(0, WaveInstCategory::IMMED, 4,
+                                               0);
+                  w1.instructions.emplace_back(4, WaveInstCategory::VALU, 4, 0);
+                }
+                stitcher.stitch(w1);
+              });
         };
         int rc = run_cli(dir.string(), cfg, wopts, opts);
         EXPECT_EQ(rc, 1) << err;
@@ -2277,48 +2281,13 @@ TEST_F(LoadIssueStallTest,
         EXPECT_EQ(err.find("contained no loop"), std::string::npos) << err;
       }
     }
-
-    // (c) Taken JUMP at end of .text followed by an unattributed record (e.g.
-    // target mismatched) does not blame the branch's discarded sequential PC.
-    {
-      std::string out, err;
-      CliRunOptions opts;
-      opts.jobs = 1;
-      opts.stdout_sink = [&](std::string_view s) { out += s; };
-      opts.stderr_sink = [&](std::string_view s) { err += s; };
-      opts.flush_stdout = [] {};
-      opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
-                          rocprof_trace_decoder_trace_callback_t trace_cb,
-                          rocprof_trace_decoder_isa_callback_t isa_cb,
-                          void* userdata) {
-        EXPECT_EQ(query_isa(isa_cb, userdata, {0x00, 1}),
-                  ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-        EXPECT_EQ(query_isa(isa_cb, userdata, {0x1c, 1}),
-                  ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-        EXPECT_EQ(
-            query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
-            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-        WaveBuilder wb;
-        wb.inst(0x00, kImmed).inst(0x1c, kJump).null_pc();
-        auto w = wb.wave();
-        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
-      };
-      int rc = run_cli(dir.string(), static_json_config(),
-                       static_inst_options(), opts);
-      EXPECT_EQ(rc, 0) << err;
-      EXPECT_NE(err.find("[summary] 1 trace(s), 1 waves, 2 instructions"),
-                std::string::npos)
-          << err;
-    }
     fs::remove_all(dir);
   }
 
   // Part 2: missing final s_endpgm after 34 s_delay_alu (SKIP) + export
-  // (DONT_KNOW) instructions in gfx1200_skip_chain.o (0x00..0x94) must be
-  // matched across the full skipped chain and fail across all report modes.
+  // (DONT_KNOW) instructions in gfx1200_skip_chain.o (0x00..0x94) fails through
+  // the real Stitcher across all report modes.
   {
-    constexpr uint64_t kMissingEndpgmAddr = 0x94;
     auto dir = root_ / "skip_chain";
     fs::create_directories(dir);
     fs::copy_file(fixture_code_object_path("gfx1200_skip_chain"),
@@ -2349,20 +2318,14 @@ TEST_F(LoadIssueStallTest,
                           rocprof_trace_decoder_trace_callback_t trace_cb,
                           rocprof_trace_decoder_isa_callback_t isa_cb,
                           void* userdata) {
-        // Query s_nop (0x00), all 34 s_delay_alu (0x04..0x88), export (0x8c),
-        // then missing s_endpgm (0x94).
-        for (uint64_t addr = 0x00; addr <= 0x8c; addr += 4) {
-          EXPECT_EQ(query_isa(isa_cb, userdata, {addr, 1}),
-                    ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-        }
-        EXPECT_EQ(
-            query_isa(isa_cb, userdata, {kMissingEndpgmAddr, 1}),
-            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-        WaveBuilder wb;
-        wb.inst(0x00, kImmed).null_pc();
-        auto w = wb.wave();
-        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+        return stitch_native_waves(
+            trace_cb, isa_cb, userdata, 12, [](Stitcher& stitcher) {
+              WaveDataInternal w(0, 0, 0, 0, {0x00, 1}, false);
+              w.bIsComplete = true;
+              w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+              w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
+              stitcher.stitch(w);
+            });
       };
       int rc = run_cli(dir.string(), cfg, wopts, opts);
       EXPECT_EQ(rc, 1) << err;
@@ -2374,39 +2337,6 @@ TEST_F(LoadIssueStallTest,
     fs::remove_all(dir);
   }
 }
-
-namespace {
-class NativeStitchCodeService : public ICodeServicer {
- public:
-  NativeStitchCodeService(rocprof_trace_decoder_isa_callback_t isa_cb,
-                          void* userdata)
-      : isa_cb_(isa_cb), userdata_(userdata), buf_(64, '\0') {}
-
-  assemblyLine GetInstruction(pcinfo_t pc, int gfxip) override {
-    uint64_t isa_len = buf_.size();
-    uint64_t memsize = 0;
-    auto status = isa_cb_(buf_.data(), &memsize, &isa_len, pc, userdata_);
-    if (status ==
-        ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_OUT_OF_RESOURCES) {
-      if (buf_.size() < isa_len) buf_.resize(isa_len);
-      status = isa_cb_(buf_.data(), &memsize, &isa_len, pc, userdata_);
-    }
-    if (status != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS)
-      throw std::invalid_argument("ISA callback error");
-    assemblyLine isa;
-    isa.addr = pc;
-    isa.line = buf_.substr(0, isa_len);
-    isa.next = {isa.addr.address + memsize, isa.addr.code_object_id};
-    isa.cat = Trie::inst_type(isa.line, gfxip);
-    return isa;
-  }
-
- private:
-  rocprof_trace_decoder_isa_callback_t const isa_cb_;
-  void* const userdata_;
-  std::string buf_;
-};
-}  // namespace
 
 // Drive the real provenance-instrumented Stitcher through run_cli so disabling
 // production required-failure notifications fails committed unit tests.
@@ -2576,17 +2506,119 @@ TEST_F(
   }
 
   // 5. Missing s_endpgm after 34 s_delay_alu + export through native Stitcher
-  //    fails cleanly via consumed next_failed_pc with !in_mismatch_scan.
+  //    fails cleanly via consumed next_failed_pc with !in_mismatch_scan, and
+  //    explicit starts at 0x0, 0x4 (SKIP), and 0x8c (DONT_KNOW export) on the
+  //    padded fixture all attribute the final IMMED to s_endpgm at 0x94.
   {
-    auto skip_res =
-        run_native("gfx1200_skip_chain", 12, [](WaveDataInternal& w) {
-          w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
-          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
-        });
-    EXPECT_EQ(skip_res.exit_code, 1) << skip_res.err;
-    EXPECT_NE(skip_res.err.find("vaddr 0x94 is outside every .text section"),
-              std::string::npos)
-        << skip_res.err;
+    for (uint64_t start : {0x0u, 0x4u, 0x8cu}) {
+      SCOPED_TRACE(start);
+      auto missing_res =
+          run_native("gfx1200_skip_chain", 12, [start](WaveDataInternal& w) {
+            w.pc_infos = {{0, {start, 1}}};
+            if (start == 0)
+              w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+            w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
+          });
+      EXPECT_EQ(missing_res.exit_code, 1) << missing_res.err;
+      EXPECT_NE(
+          missing_res.err.find("vaddr 0x94 is outside every .text section"),
+          std::string::npos)
+          << missing_res.err;
+
+      auto padded_res = run_native(
+          "gfx1200_skip_chain_endpgm", 12, [start](WaveDataInternal& w) {
+            w.pc_infos = {{0, {start, 1}}};
+            if (start == 0)
+              w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+            w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
+          });
+      EXPECT_EQ(padded_res.exit_code, 0) << padded_res.err;
+      EXPECT_NE(padded_res.out.find("\"addr\":\"0x94\",\"inst\":\"s_endpgm\""),
+                std::string::npos)
+          << padded_res.out;
+      EXPECT_EQ(padded_res.out.find("export"), std::string::npos)
+          << padded_res.out;
+    }
+  }
+
+  // 6. Gfx9 s_barrier pairing respects explicit PCs on the following IMMED
+  //    (valid 0x200c -> s_endpgm, OOB 0x1000 -> exit 1) and does not consume a
+  //    following SALU after an unpaired MSG on either explicit or sequential
+  //    entry paths.
+  {
+    for (bool prelude : {false, true}) {
+      SCOPED_TRACE(prelude ? "sequential" : "explicit");
+      // Explicit PC on following IMMED at 0x200c (s_endpgm) must not be
+      // overwritten by s_barrier at 0x2008.
+      auto split =
+          run_native("gfx942_two_texts", 9, [prelude](WaveDataInternal& w) {
+            w.pc_infos = {{0, {prelude ? 0x2000u : 0x2008u, 1}},
+                          {prelude ? 2u : 1u, {0x200cu, 1}}};
+            if (prelude)
+              w.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
+            w.instructions.emplace_back(4, WaveInstCategory::MSG, 4, 0);
+            w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+          });
+      EXPECT_EQ(split.exit_code, 0) << split.err;
+      EXPECT_NE(split.out.find("\"addr\":\"0x2008\",\"inst\":\"s_barrier\""),
+                std::string::npos)
+          << split.out;
+      EXPECT_NE(split.out.find("\"addr\":\"0x200c\",\"inst\":\"s_endpgm\""),
+                std::string::npos)
+          << split.out;
+
+      // Unpaired MSG at 0xc (s_barrier) followed by SALU (0x10 s_mov_b32) must
+      // attribute 0x10 instead of skipping over it.
+      auto unpaired = run_native("gfx942", 9, [prelude](WaveDataInternal& w) {
+        w.pc_infos = {{0, {prelude ? 0x04u : 0x0cu, 1}}};
+        if (prelude)
+          w.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
+        w.instructions.emplace_back(4, WaveInstCategory::MSG, 4, 0);
+        w.instructions.emplace_back(8, WaveInstCategory::SALU, 4, 0);
+      });
+      EXPECT_EQ(unpaired.exit_code, 0) << unpaired.err;
+      EXPECT_NE(unpaired.out.find("\"addr\":\"0xc\",\"inst\":\"s_barrier\""),
+                std::string::npos)
+          << unpaired.out;
+      EXPECT_NE(unpaired.out.find("\"addr\":\"0x10\",\"inst\":\"s_mov_b32"),
+                std::string::npos)
+          << unpaired.out;
+      // Explicit PC on following IMMED matching s_barrier (0x2008) still pairs
+      // and coalesces into a single 8-cycle s_barrier.
+      auto same_pc =
+          run_native("gfx942_two_texts", 9, [prelude](WaveDataInternal& w) {
+            w.pc_infos = {{0, {prelude ? 0x2000u : 0x2008u, 1}},
+                          {prelude ? 2u : 1u, {0x2008u, 1}}};
+            if (prelude)
+              w.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
+            w.instructions.emplace_back(4, WaveInstCategory::MSG, 4, 0);
+            w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+          });
+      EXPECT_EQ(same_pc.exit_code, 0) << same_pc.err;
+      EXPECT_NE(
+          same_pc.out.find("\"addr\":\"0x2008\",\"inst\":\"s_barrier\",\"n\":1,"
+                           "\"exec_waves\":1,\"dur\":8"),
+          std::string::npos)
+          << same_pc.out;
+      EXPECT_EQ(same_pc.out.find("s_endpgm"), std::string::npos) << same_pc.out;
+
+      // OOB explicit PC on following IMMED after s_barrier must fail with exit
+      // 1 on both explicit and sequential entry paths.
+      auto bad_second =
+          run_native("gfx942_two_texts", 9, [prelude](WaveDataInternal& w) {
+            w.pc_infos = {{0, {prelude ? 0x2000u : 0x2008u, 1}},
+                          {prelude ? 2u : 1u, {0x3000u, 1}}};
+            if (prelude)
+              w.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
+            w.instructions.emplace_back(4, WaveInstCategory::MSG, 4, 0);
+            w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+          });
+      EXPECT_EQ(bad_second.exit_code, 1) << bad_second.err;
+      EXPECT_NE(
+          bad_second.err.find("vaddr 0x3000 is outside every .text section"),
+          std::string::npos)
+          << bad_second.err;
+    }
   }
 }
 

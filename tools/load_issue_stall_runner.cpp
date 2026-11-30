@@ -7,7 +7,6 @@
 #include "my_rocperf_tool/loop_profile.h"
 #include "my_rocperf_tool/loop_report.h"
 #include "my_rocperf_tool/report_document.h"
-#include "my_rocperf_tool/trace_pc.h"
 #include "my_rocperf_tool/wave_analysis.h"
 
 #include "trace_decoder_api.h"
@@ -15,7 +14,6 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
 
@@ -113,45 +111,17 @@ struct trace_decoder_context {
   // The first code-object disassembly/lookup error encountered during decode
   // (shared with WaveAnalysis's classifier).
   std::optional<std::string>& code_object_decode_error;
-  // Failed ISA lookups (out-of-range PC or failed decode of an adjacent
-  // section) observed while stitching the current wave, cleared on each
-  // RECORD_WAVE batch. A failed lookup is promoted to code_object_decode_error
-  // if it was not yet a known sequential fall-through of a decoded instruction
-  // at lookup time (e.g. an explicit NEW_PC/pc_info or branch target), if an
-  // attributed instruction in the wave fell through directly into it (across
-  // any number of decoder SKIP/DONT_KNOW instructions) before an unattributed
-  // record, if a wave had zero attributed records with unattributed records,
-  // if lookup count exceeds attributed benign lookaheads plus at most one
-  // reachable mismatch-recovery tail scan per wave, or if it remains
-  // unconsumed when parse_data returns.
+  // Failed ISA lookups (out-of-range PC or failed decode of a section)
+  // observed while stitching the current wave, cleared on each RECORD_WAVE
+  // batch. The provenance-instrumented Stitcher reports required failures via
+  // on_stitch_required_isa_failure; keeping the error text here lets it report
+  // the exact LLVM diagnostic (and preserves the error if parse_data aborts
+  // before RECORD_WAVE).
   struct FailedIsaLookup {
     rocprofiler_thread_trace_decoder_pc_t pc;
     std::string error;
-    uint64_t count = 0;
-    uint64_t benign_attributed_count = 0;
-    uint64_t benign_tail_mismatch_count = 0;
-    bool saw_unknown_fallthrough = false;
-    bool matched_unattributed_fallthrough = false;
   };
   std::vector<FailedIsaLookup> wave_failed_isa_lookups;
-  // PCs known to be the immediate sequential fall-through (pc + size) of a
-  // successfully decoded instruction cached by the decoder in this trace.
-  llvm::DenseSet<rocprofiler_thread_trace_decoder_pc_t> known_fallthrough_pcs;
-  // Decoder SKIP and DONT_KNOW instructions (skipped without wave attribution
-  // in stitch.cpp) -> their next PC.
-  llvm::DenseMap<rocprofiler_thread_trace_decoder_pc_t,
-                 rocprofiler_thread_trace_decoder_pc_t>
-      known_skip_next;
-  // Successfully decoded instructions that do not unconditionally terminate
-  // stitchWave's mismatch-recovery scan -> their next PC.
-  llvm::DenseMap<rocprofiler_thread_trace_decoder_pc_t,
-                 rocprofiler_thread_trace_decoder_pc_t>
-      known_mismatch_scan_next;
-  // True once our provenance-instrumented Stitcher has started stitching at
-  // least one wave for this trace. When true, Stitcher directly reports every
-  // required ISA lookup failure at its call site via on_required_failure, so
-  // RECORD_WAVE does not apply the mock-decode_fn fallback heuristic.
-  bool used_provenance_stitcher = false;
   // Distinct non-NONE decoder INFO notifications in first-seen order.
   std::vector<rocprofiler_thread_trace_decoder_info_t> decoder_infos;
 
@@ -190,45 +160,9 @@ uint64_t att_decoder_se_data_callback(uint8_t** buffer, uint64_t* buffer_size,
   return data_size;
 }
 
-// Matches rocprof-trace-decoder's InstCategory::SKIP and
-// InstCategory::DONT_KNOW classification (trie.cpp / trie.h), both of which
-// stitch.cpp skips without emitting a wave record.
-bool is_decoder_skipped_instruction(std::string_view inst_text) {
-  if (inst_text.find("branch") != std::string_view::npos) return false;
-  if (inst_text.rfind("v_", 0) == 0) return false;
-  if (inst_text.rfind("s_", 0) == 0) {
-    return inst_text.rfind("s_wait_dep", 0) == 0 ||
-           inst_text.rfind("s_wait_alu", 0) == 0 ||
-           inst_text.rfind("s_set_vgpr", 0) == 0 ||
-           inst_text.rfind("s_delay", 0) == 0;
-  }
-  if (inst_text.rfind("buffer_nop", 0) == 0) return true;
-  static constexpr std::string_view kKnownNonScalarPrefixes[] = {
-      "buffer_l", "buffer_s", "buffer_a", "buffer_g", "buffer_i", "buffer_w",
-      "buffer_p", "buffer_d", "tbuffer_", "flat_",    "global_",  "scratch_",
-      "cluster_", "tensor_",  "ds_",      "lds_",     "dds_",     "image_bvh",
-      "image_l",  "image_s",  "image_a",  "image_m",  "image_g",
-  };
-  for (std::string_view prefix : kKnownNonScalarPrefixes) {
-    if (inst_text.rfind(prefix, 0) == 0) return false;
-  }
-  return true;
-}
-
-// Instructions that unconditionally terminate stitchWave's mismatch-recovery
-// forward scan (stitch.cpp:213-275).
-bool stops_decoder_mismatch_scan(std::string_view inst_text) {
-  if (inst_text.find("branch") != std::string_view::npos) return true;
-  if (inst_text.find("_load_") != std::string_view::npos &&
-      inst_text.find("scratch_") == std::string_view::npos)
-    return true;
-  return false;
-}
-
 void record_wave_isa_failure(trace_decoder_context& ctx,
                              rocprofiler_thread_trace_decoder_pc_t pc,
                              llvm::Error err) {
-  const bool unknown_fallthrough = ctx.known_fallthrough_pcs.count(pc) == 0;
   auto it =
       std::find_if(ctx.wave_failed_isa_lookups.begin(),
                    ctx.wave_failed_isa_lookups.end(), [&](const auto& entry) {
@@ -237,26 +171,14 @@ void record_wave_isa_failure(trace_decoder_context& ctx,
                    });
   if (it != ctx.wave_failed_isa_lookups.end()) {
     llvm::consumeError(std::move(err));
-    it->count++;
-    if (unknown_fallthrough) it->saw_unknown_fallthrough = true;
     return;
   }
-  ctx.wave_failed_isa_lookups.push_back(
-      {pc, llvm::toString(std::move(err)), /*count=*/1,
-       /*benign_attributed_count=*/0, /*benign_tail_mismatch_count=*/0,
-       /*saw_unknown_fallthrough=*/unknown_fallthrough,
-       /*matched_unattributed_fallthrough=*/false});
-}
-
-void on_stitch_wave_begin(void* userdata) {
-  auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
-  ctx.used_provenance_stitcher = true;
+  ctx.wave_failed_isa_lookups.push_back({pc, llvm::toString(std::move(err))});
 }
 
 void on_stitch_required_isa_failure(rocprofiler_thread_trace_decoder_pc_t pc,
                                     void* userdata) {
   auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
-  ctx.used_provenance_stitcher = true;
   if (ctx.code_object_decode_error) return;
   if (pc.code_object_id == 0) {
     if (!ctx.unresolved_raw_pc_addr) ctx.unresolved_raw_pc_addr = pc.address;
@@ -298,7 +220,7 @@ void on_stitch_required_isa_failure(rocprofiler_thread_trace_decoder_pc_t pc,
 struct ScopedStitchProvenanceObserver {
   explicit ScopedStitchProvenanceObserver(trace_decoder_context& ctx)
       : prev_(my_rocperf_tool_set_stitch_provenance_observer(
-            {&on_stitch_wave_begin, &on_stitch_required_isa_failure, &ctx})) {}
+            {nullptr, &on_stitch_required_isa_failure, &ctx})) {}
   ~ScopedStitchProvenanceObserver() {
     my_rocperf_tool_set_stitch_provenance_observer(prev_);
   }
@@ -333,10 +255,11 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
   // The stitcher speculatively probes `line->next` after every instruction,
   // including the final `s_endpgm` at the end of a `.text` section (which may
   // land outside `.text` or inside an adjacent unexecuted `.text` section).
-  // Defer any lookup/decode error per wave until RECORD_WAVE verifies whether
-  // the probed PC was harmless speculative lookahead or needed by a wave
-  // instruction; RECORD_WAVE independently validates every executed wave PC
-  // with try_size_at, and --decode_all_insts decodes every section eagerly.
+  // Defer any lookup/decode error per wave so Stitcher's provenance observer
+  // (`on_stitch_required_isa_failure`) promotes only required failures with
+  // their exact LLVM error; RECORD_WAVE independently validates every executed
+  // wave PC with try_size_at, and --decode_all_insts decodes every section
+  // eagerly.
   auto text_size = obj->try_copy_text_at(
       pc.address, llvm::MutableArrayRef<char>(isa_instruction, *isa_size));
   if (!text_size) {
@@ -354,17 +277,8 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
   }
   *isa_size = *text_size;
   *isa_memory_size = *inst_size;
-  const std::string_view text_view(isa_instruction, *text_size);
-  if (!ctx.used_provenance_stitcher) {
-    const rocprofiler_thread_trace_decoder_pc_t next_pc{pc.address + *inst_size,
-                                                        pc.code_object_id};
-    ctx.known_fallthrough_pcs.insert(next_pc);
-    if (is_decoder_skipped_instruction(text_view))
-      ctx.known_skip_next[pc] = next_pc;
-    if (!stops_decoder_mismatch_scan(text_view))
-      ctx.known_mismatch_scan_next[pc] = next_pc;
-  }
-  if (triggers_decoder_classifier_init(text_view)) {
+  if (triggers_decoder_classifier_init(
+          std::string_view(isa_instruction, *text_size))) {
     ctx.classifier_initialized = true;
   }
   return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
@@ -384,9 +298,9 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
       // RECORD_INFO warnings. Validate every attributed wave record's code
       // object ID and section membership before report selection so errors
       // are consistent across all --report modes (including none/loop_summary).
+      ctx.wave_failed_isa_lookups.clear();
       if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
           ctx.code_object_decode_error || !trace_events || trace_size == 0) {
-        ctx.wave_failed_isa_lookups.clear();
         break;
       }
       const auto* waves =
@@ -394,60 +308,15 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
               trace_events);
       uint64_t last_co_id = 0;
       const ObjectFileInfo* last_obj = nullptr;
-      const bool check_isa_failures =
-          !ctx.used_provenance_stitcher && !ctx.wave_failed_isa_lookups.empty();
-      bool any_unattributed_inst = false;
-      bool any_unattributed_only_wave = false;
       for (size_t wave_n = 0; wave_n < trace_size; wave_n++) {
         const auto& wave = waves[wave_n];
-        uint64_t wave_attributed_count = 0;
-        bool wave_has_unattributed_inst = false;
-        bool wave_ends_unattributed = false;
-        std::optional<size_t> pending_benign_idx;
-        std::optional<rocprofiler_thread_trace_decoder_pc_t> prev_msg_pc;
-        std::optional<rocprofiler_thread_trace_decoder_pc_t>
-            prev_attrib_next_pc;
-        std::optional<rocprofiler_thread_trace_decoder_pc_t> tail_start_next_pc;
         for (uint64_t j = 0; j < wave.instructions_size; ++j) {
-          const auto& inst = wave.instructions_array[j];
-          const auto& pc = inst.pc;
+          const auto& pc = wave.instructions_array[j].pc;
           if (pc.code_object_id == 0) {
             if (pc.address != 0) {
               ctx.unresolved_raw_pc_addr = pc.address;
               break;
             }
-            // CONTEXT (CWSR/trap) and internal sentinel categories >= INST_LAST
-            // (such as WAVE_NOT_FINISHED) are never attributed by the stitcher,
-            // so they neither indicate failed attribution nor break fall-
-            // through tracking from the preceding attributed instruction.
-            if (inst.category !=
-                    ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT &&
-                inst.category < ROCPROFILER_THREAD_TRACE_DECODER_INST_LAST) {
-              wave_has_unattributed_inst = true;
-              any_unattributed_inst = true;
-              wave_ends_unattributed = true;
-              pending_benign_idx.reset();
-              if (check_isa_failures && prev_attrib_next_pc) {
-                tail_start_next_pc = prev_attrib_next_pc;
-                rocprofiler_thread_trace_decoder_pc_t cur =
-                    *prev_attrib_next_pc;
-                for (;;) {
-                  for (auto& entry : ctx.wave_failed_isa_lookups) {
-                    if (entry.pc.code_object_id == cur.code_object_id &&
-                        entry.pc.address == cur.address) {
-                      entry.matched_unattributed_fallthrough = true;
-                    }
-                  }
-                  auto skip_it = ctx.known_skip_next.find(cur);
-                  if (skip_it == ctx.known_skip_next.end() ||
-                      skip_it->second.address <= cur.address)
-                    break;
-                  cur = skip_it->second;
-                }
-              }
-              prev_attrib_next_pc.reset();
-            }
-            prev_msg_pc.reset();
             continue;
           }
           if (pc.code_object_id != last_co_id) {
@@ -464,95 +333,11 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
                 llvm::toString(inst_size.takeError());
             break;
           }
-          wave_attributed_count++;
-          wave_ends_unattributed = false;
-          tail_start_next_pc.reset();
-          if (check_isa_failures) {
-            const rocprofiler_thread_trace_decoder_pc_t next_pc{
-                pc.address + *inst_size, pc.code_object_id};
-            // A classic gfx9 s_barrier emits two records (MESSAGE + IMMED) at
-            // the same PC, for which the stitcher probes line->next only once.
-            // Keep the pending lookahead open across the paired IMMED token.
-            const bool is_barrier_second_half =
-                prev_msg_pc &&
-                inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED &&
-                prev_msg_pc->code_object_id == pc.code_object_id &&
-                prev_msg_pc->address == pc.address;
-            if (!is_barrier_second_half) {
-              if (pending_benign_idx) {
-                ctx.wave_failed_isa_lookups[*pending_benign_idx]
-                    .benign_attributed_count++;
-                pending_benign_idx.reset();
-              }
-              for (size_t idx = 0; idx < ctx.wave_failed_isa_lookups.size();
-                   ++idx) {
-                const auto& entry = ctx.wave_failed_isa_lookups[idx];
-                if (entry.pc.code_object_id == next_pc.code_object_id &&
-                    entry.pc.address == next_pc.address) {
-                  if (inst.category ==
-                      ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP)
-                    ctx.wave_failed_isa_lookups[idx].benign_attributed_count++;
-                  else
-                    pending_benign_idx = idx;
-                  break;
-                }
-              }
-            }
-            if (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_MESSAGE)
-              prev_msg_pc = pc;
-            else
-              prev_msg_pc.reset();
-            if (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP)
-              prev_attrib_next_pc.reset();
-            else
-              prev_attrib_next_pc = next_pc;
-          }
         }
         if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
             ctx.code_object_decode_error)
           break;
-        if (pending_benign_idx)
-          ctx.wave_failed_isa_lookups[*pending_benign_idx]
-              .benign_attributed_count++;
-        if (check_isa_failures && wave_ends_unattributed &&
-            tail_start_next_pc) {
-          // stitchWave's mismatch-recovery scan can run forward from the last
-          // attributed instruction before an unattributed wave tail at most
-          // once per wave (breaking immediately on !line). Credit at most one
-          // benign tail mismatch lookup for failed PCs reachable sequentially
-          // from that point.
-          rocprofiler_thread_trace_decoder_pc_t cur = *tail_start_next_pc;
-          for (;;) {
-            for (auto& entry : ctx.wave_failed_isa_lookups) {
-              if (entry.pc.code_object_id == cur.code_object_id &&
-                  entry.pc.address == cur.address) {
-                entry.benign_tail_mismatch_count++;
-              }
-            }
-            auto next_it = ctx.known_mismatch_scan_next.find(cur);
-            if (next_it == ctx.known_mismatch_scan_next.end() ||
-                next_it->second.address <= cur.address)
-              break;
-            cur = next_it->second;
-          }
-        }
-        if (wave_attributed_count == 0 && wave_has_unattributed_inst)
-          any_unattributed_only_wave = true;
       }
-      if (!ctx.unresolved_raw_pc_addr && !ctx.unknown_code_object_id &&
-          !ctx.code_object_decode_error && check_isa_failures) {
-        for (const auto& entry : ctx.wave_failed_isa_lookups) {
-          const uint64_t max_benign =
-              entry.benign_attributed_count + entry.benign_tail_mismatch_count;
-          if (entry.saw_unknown_fallthrough ||
-              entry.matched_unattributed_fallthrough ||
-              any_unattributed_only_wave || entry.count > max_benign) {
-            ctx.code_object_decode_error = entry.error;
-            break;
-          }
-        }
-      }
-      ctx.wave_failed_isa_lookups.clear();
       if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
           ctx.code_object_decode_error)
         break;
@@ -856,9 +641,8 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
            msg ? msg : "Unknown info parameter.");
   }
   if (!code_object_decode_error &&
-      !decoder_ctx.wave_failed_isa_lookups.empty() &&
-      (!decoder_ctx.used_provenance_stitcher ||
-       parse_res != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS)) {
+      parse_res != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS &&
+      !decoder_ctx.wave_failed_isa_lookups.empty()) {
     code_object_decode_error =
         decoder_ctx.wave_failed_isa_lookups.front().error;
   }

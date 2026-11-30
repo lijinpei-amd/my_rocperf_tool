@@ -1181,5 +1181,216 @@ TEST(DetectLoopsTest, ManySharedHeaderLatchesCompleteWithoutQuadraticBlowup) {
   EXPECT_EQ(info.loops.size(), kLatches);
 }
 
+// A loop falling through its closing branch (0x108 -> 0x10c) and jumping back
+// mid-body (0x104) before taking its back-edge (0x108 -> 0x100) must stay in
+// the same iteration (2 iterations / 8 records / 32 cycles for 0x108->0x100).
+TEST(DetectLoopsTest,
+     ClosingBranchFallthroughReturningMidBodyStaysOneIteration) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kMid = 0x104;
+  constexpr uint64_t kBranch = 0x108;
+  constexpr uint64_t kSide = 0x10c;
+  constexpr uint64_t kAfter = 0x110;
+  constexpr BackEdge kOuter{kCodeObject, kBranch, kHeader};
+
+  WaveBuilder builder;
+  builder.inst(kHeader, kSalu)
+      .inst(kMid, kSalu)
+      .inst(kBranch, kNext)
+      .inst(kSide, kJump)
+      .inst(kMid, kSalu)
+      .inst(kBranch, kJump)
+      .inst(kHeader, kSalu)
+      .inst(kMid, kSalu)
+      .inst(kBranch, kNext)
+      .inst(kSide, kNext)
+      .inst(kAfter, kSalu);
+
+  auto info = detect_loops(builder.wave());
+  const DetectedLoop* outer_loop = nullptr;
+  for (const auto& loop : info.loops) {
+    if (loop.back_edge == kOuter) outer_loop = &loop;
+  }
+  ASSERT_NE(outer_loop, nullptr);
+  EXPECT_EQ(outer_loop->stats.iteration_count, 2u);
+  EXPECT_EQ(outer_loop->stats.total_inst_count, 8u);
+  EXPECT_EQ(outer_loop->stats.total_duration, 8u * kDuration);
+}
+
+// Appending an epilogue call to a helper PC (0x180) previously executed inside
+// an inner loop must not reverse shared-header nesting (must still report 6
+// inner passes and 2 outer passes with identical record totals).
+TEST(DetectLoopsTest,
+     EpilogueReusingInnerHelperDoesNotReverseSharedHeaderNesting) {
+  constexpr uint64_t kSharedHeader = 0x100;
+  constexpr uint64_t kInnerBody = 0x104;
+  constexpr uint64_t kInnerBranch = 0x108;
+  constexpr uint64_t kOuterGuard = 0x10c;
+  constexpr uint64_t kOuterBranch = 0x110;
+  constexpr uint64_t kHelper = 0x180;
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kSharedHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kSharedHeader};
+
+  for (int mode = 0; mode < 6; ++mode) {
+    // mode 0: single invocation without epilogue
+    // mode 1: single invocation with epilogue prelude (0x114, 0x118) + helper
+    // mode 2: two invocations separated by epilogue prelude + helper
+    // mode 3: single invocation jumping directly from outer guard 0x10c to
+    //         reused helper 0x180 without any unseen epilogue prelude PC
+    // mode 4: two invocations jumping directly from 0x10c to reused helper
+    //         0x180 between invocations
+    // mode 5: cold out-of-range outer guard 0x120 jumping directly to reused
+    //         helper 0x180 without any unseen epilogue prelude PC
+    SCOPED_TRACE(mode);
+    const int invocations = (mode == 2 || mode == 4) ? 2 : 1;
+    const bool direct_helper = (mode >= 3);
+    const uint64_t guard_pc = (mode == 5) ? 0x120u : kOuterGuard;
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+      inst.duration = kDuration;
+    };
+
+    for (int inv = 0; inv < invocations; ++inv) {
+      for (int outer = 0; outer < 2; ++outer) {
+        for (int inner = 0; inner < 2; ++inner) {
+          add(kSharedHeader, kNext);
+          add(kInnerBody, kSalu);
+          add(kHelper, kSalu);
+          add(kInnerBranch, kJump);
+        }
+        add(kSharedHeader, kJump);
+        if (outer == 0) {
+          add(guard_pc, mode == 5 ? kJump : kNext);
+          add(kOuterBranch, kJump);
+        } else {
+          add(guard_pc, kJump);
+          if (!direct_helper) add(0x114, kSalu);
+        }
+      }
+      if (mode == 1 || mode == 2) {
+        add(0x118, kSalu);
+        add(kHelper, kSalu);
+        add(0x11c, kSalu);
+      } else if (direct_helper) {
+        add(kHelper, kSalu);
+        add(0x11c, kSalu);
+      }
+    }
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave);
+    if (mode != 5) ASSERT_EQ(info.loops.size(), 2u);
+    const DetectedLoop* inner_loop = nullptr;
+    const DetectedLoop* outer_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner_loop = &loop;
+      if (loop.back_edge == kOuter) outer_loop = &loop;
+    }
+    ASSERT_NE(inner_loop, nullptr);
+    ASSERT_NE(outer_loop, nullptr);
+
+    const uint64_t expected_outer_insts = (mode == 5) ? 15u : 17u;
+    EXPECT_EQ(inner_loop->stats.iteration_count,
+              static_cast<uint64_t>(6 * invocations));
+    EXPECT_EQ(inner_loop->stats.total_inst_count,
+              static_cast<uint64_t>(14 * invocations));
+    EXPECT_EQ(outer_loop->stats.iteration_count,
+              static_cast<uint64_t>(2 * invocations));
+    EXPECT_EQ(outer_loop->stats.total_inst_count,
+              expected_outer_insts * invocations);
+  }
+}
+
+// A partial wave cut off on a previously unseen in-body PC (0x106) after a
+// shared header's final taken back-edge must not fabricate an exit pass that
+// reverses nesting.
+TEST(DetectLoopsTest, PartialInBodyCutoffDoesNotFabricateSharedHeaderExit) {
+  constexpr uint64_t kSharedHeader = 0x100;
+  constexpr uint64_t kInnerBody = 0x104;
+  constexpr uint64_t kUnseenInBody = 0x106;
+  constexpr uint64_t kOuterBranch = 0x108;
+  constexpr uint64_t kOuterGuard = 0x10c;
+  constexpr uint64_t kInnerBranch = 0x110;
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kSharedHeader};
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kSharedHeader};
+
+  WaveBuilder builder;
+  // Pass 1 (inner): 0x100 -> 0x104 -> 0x110 (JUMP -> 0x100)
+  // Pass 2 (outer): 0x100 -> 0x10c -> 0x108 (JUMP -> 0x100)
+  // Pass 3 (partial cutoff in inner body on previously unseen PC 0x106):
+  builder.inst(kSharedHeader, kSalu)
+      .inst(kInnerBody, kSalu)
+      .inst(kInnerBranch, kJump)
+      .inst(kSharedHeader, kSalu)
+      .inst(kOuterGuard, kSalu)
+      .inst(kOuterBranch, kJump)
+      .inst(kSharedHeader, kSalu)
+      .inst(kInnerBody, kSalu)
+      .inst(kUnseenInBody, kSalu);
+
+  auto info = detect_loops(builder.wave());
+  ASSERT_EQ(info.loops.size(), 2u);
+  const DetectedLoop* inner_loop = nullptr;
+  const DetectedLoop* outer_loop = nullptr;
+  for (const auto& loop : info.loops) {
+    if (loop.back_edge == kInner) inner_loop = &loop;
+    if (loop.back_edge == kOuter) outer_loop = &loop;
+  }
+  ASSERT_NE(inner_loop, nullptr);
+  ASSERT_NE(outer_loop, nullptr);
+  // Tier 3 (higher source_addr 0x110 is inner): inner runs 3 passes (taken
+  // 0x110, outer-flushed 0x100..0x108, partial tail), outer runs 2 passes.
+  EXPECT_EQ(inner_loop->stats.iteration_count, 3u);
+  EXPECT_EQ(outer_loop->stats.iteration_count, 2u);
+}
+
+// Many sequential completed shared-header nests followed by a long epilogue
+// must deactivate each completed header instead of retaining trailing PCs.
+TEST(DetectLoopsTest,
+     ManySequentialSharedHeaderNestsWithLongEpilogueStayBounded) {
+  constexpr unsigned kNests = 64;
+  constexpr unsigned kTrailing = 4000;
+  std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+  insts.reserve(kNests * 10u + kTrailing);
+  auto emit = [&](uint64_t addr,
+                  rocprofiler_thread_trace_decoder_inst_category_t cat) {
+    auto& inst = insts.emplace_back();
+    inst.pc = {addr, kCodeObject};
+    inst.category = cat;
+    inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+    inst.duration = kDuration;
+  };
+  uint64_t start = 0x100;
+  for (unsigned h = 0; h < kNests; ++h) {
+    for (int outer = 0; outer < 2; ++outer) {
+      for (int inner = 0; inner < 2; ++inner) {
+        emit(start, kSalu);
+        emit(start + 4, inner ? kNext : kJump);
+      }
+      emit(start + 8, outer ? kNext : kJump);
+    }
+    start += 12;
+  }
+  for (unsigned t = 0; t < kTrailing; ++t) {
+    emit(start, kSalu);
+    start += 4;
+  }
+
+  rocprofiler_thread_trace_decoder_wave_t wave{};
+  wave.instructions_array = insts.data();
+  wave.instructions_size = insts.size();
+
+  auto info = detect_loops(wave);
+  EXPECT_EQ(info.loops.size(), 2u * kNests);
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool
