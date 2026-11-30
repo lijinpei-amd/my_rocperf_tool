@@ -9,6 +9,7 @@
 #include "my_rocperf_tool/report_document.h"
 #include "my_rocperf_tool/wave_analysis.h"
 
+#include "stitch_provenance.h"
 #include "trace_decoder_api.h"
 #include "trace_decoder_types.h"
 
@@ -68,21 +69,6 @@ struct WorkerPhaseTimers {
 #endif
 
 namespace my_rocperf_tool {
-
-extern "C" {
-typedef void (*my_rocperf_tool_stitch_wave_begin_fn)(void* userdata);
-typedef void (*my_rocperf_tool_stitch_required_isa_failure_fn)(
-    rocprofiler_thread_trace_decoder_pc_t pc, void* userdata);
-struct my_rocperf_tool_stitch_provenance_observer_t {
-  my_rocperf_tool_stitch_wave_begin_fn on_wave_begin;
-  my_rocperf_tool_stitch_required_isa_failure_fn on_required_failure;
-  void* userdata;
-};
-
-my_rocperf_tool_stitch_provenance_observer_t
-my_rocperf_tool_set_stitch_provenance_observer(
-    my_rocperf_tool_stitch_provenance_observer_t observer);
-}
 
 bool triggers_decoder_classifier_init(std::string_view inst_text) {
   if (inst_text.empty()) return false;

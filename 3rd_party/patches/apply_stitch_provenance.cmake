@@ -40,26 +40,18 @@ function(apply_rocprof_stitch_provenance orig_path out_path)
   file(READ "${orig_path}" _src)
 
   # Hunk 1: Thread-local provenance observer registration (default-visible C
-  # entry point, zero behavior change when observer callbacks are null).
+  # entry point declared in shared stitch_provenance.h, zero behavior change
+  # when observer callbacks are null).
   set(_old_1 "#define MAX_FAILED_STTICHES 1000")
   set(_new_1 "#define MAX_FAILED_STTICHES 1000
 
+#include \"stitch_provenance.h\"
+
 extern \"C\"
 {
-typedef void (*my_rocperf_tool_stitch_wave_begin_fn)(void* userdata);
-typedef void (*my_rocperf_tool_stitch_required_isa_failure_fn)(
-    rocprofiler_thread_trace_decoder_pc_t pc, void* userdata);
-struct my_rocperf_tool_stitch_provenance_observer_t
-{
-    my_rocperf_tool_stitch_wave_begin_fn           on_wave_begin;
-    my_rocperf_tool_stitch_required_isa_failure_fn on_required_failure;
-    void*                                          userdata;
-};
-
 static thread_local my_rocperf_tool_stitch_provenance_observer_t
     g_my_rocperf_tool_stitch_observer{nullptr, nullptr, nullptr};
 
-__attribute__((visibility(\"default\")))
 my_rocperf_tool_stitch_provenance_observer_t
 my_rocperf_tool_set_stitch_provenance_observer(
     my_rocperf_tool_stitch_provenance_observer_t observer)
@@ -219,6 +211,26 @@ inline bool is_skipped_category(InstCategory cat)
         return true;
     };
 
+    auto validate_remaining_pc_infos = [&]()
+    {
+        for (size_t k = pc_info_index; k < wave.pc_infos.size(); ++k)
+        {
+            const auto& entry = wave.pc_infos.at(k);
+            if (entry.first >= static_cast<int>(insts.size())) continue;
+            const auto pc = entry.second;
+            if (!bValid(pc)) continue;
+            try
+            {
+                auto result = pctranslator->getcode(pc);
+                if (!result) throw std::exception();
+            }
+            catch (const std::exception&)
+            {
+                notify_stitch_required_failure(pc);
+            }
+        }
+    };
+
     while (inst_index < insts.size() && num_failed_stitches < MAX_FAILED_STTICHES)
     {
         while (pc_info_index < wave.pc_infos.size() && wave.pc_infos.at(pc_info_index).first <= inst_index)
@@ -226,6 +238,29 @@ inline bool is_skipped_category(InstCategory cat)
             if (wave.pc_infos.at(pc_info_index).first == inst_index)
             {
                 auto pc = wave.pc_infos.at(pc_info_index).second;
+                if (!bValid(pc))
+                {
+                    // Unfilled NEW_PC placeholder after an indirect jump / rfe
+                    // (e.g. truncated trace). Discard the unexecuted sequential
+                    // fall-through and resume at the next explicit PC, if any.
+                    next = nullptr;
+                    next_failed_pc.reset();
+                    in_mismatch_scan = false;
+                    if (pc_info_index + 1 < wave.pc_infos.size())
+                    {
+                        auto next_inst = wave.pc_infos.at(pc_info_index + 1).first;
+                        skipped_stitchs += next_inst - inst_index;
+                        inst_index = next_inst;
+                        if (inst_index >= insts.size())
+                        {
+                            pc_info_index++;
+                            validate_remaining_pc_infos();
+                            return {inst_index, barrier_gap};
+                        }
+                    }
+                    pc_info_index++;
+                    continue;
+                }
                 try
                 {
                     auto result = pctranslator->getcode(pc);
@@ -235,13 +270,21 @@ inline bool is_skipped_category(InstCategory cat)
                 }
                 catch (const std::exception&)
                 {
+                    next = nullptr;
+                    next_failed_pc.reset();
+                    in_mismatch_scan = false;
                     notify_stitch_required_failure(pc);
                     if (pc_info_index + 1 < wave.pc_infos.size())
                     {
                         auto next_inst = wave.pc_infos.at(pc_info_index + 1).first;
                         skipped_stitchs += next_inst - inst_index;
                         inst_index = next_inst;
-                        if (inst_index >= insts.size()) return {inst_index, barrier_gap};
+                        if (inst_index >= insts.size())
+                        {
+                            pc_info_index++;
+                            validate_remaining_pc_infos();
+                            return {inst_index, barrier_gap};
+                        }
                     }
                 }
             }
@@ -322,6 +365,7 @@ inline bool is_skipped_category(InstCategory cat)
             catch (...)
             {
                 notify_stitch_required_failure(inst.pc);
+                validate_remaining_pc_infos();
                 return {0, barrier_gap};
             }
             continue;
@@ -452,6 +496,15 @@ inline bool is_skipped_category(InstCategory cat)
             in_mismatch_scan = true;
         }")
   _apply_unique_replace(_src "${_old_5}" "${_new_5}" "stitchWave-matched-flag")
+
+  # Hunk 5b: Validate any remaining explicit PCs when stitchWave exits early
+  # (e.g. after a category mismatch break or MAX_FAILED_STTICHES).
+  set(_old_5b "    return {inst_index, barrier_gap};
+}")
+  set(_new_5b "    validate_remaining_pc_infos();
+    return {inst_index, barrier_gap};
+}")
+  _apply_unique_replace(_src "${_old_5b}" "${_new_5b}" "stitchWave-validate-remaining-pcs")
 
   # Hunk 6: Notify observer when Stitcher::stitch begins a wave.
   set(_old_6 "    auto stitch_rate = stitchWave(wave);")

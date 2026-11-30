@@ -4,7 +4,12 @@
 
 #include "trace_decoder_types.h"
 
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
 namespace my_rocperf_tool {
@@ -1522,65 +1527,186 @@ TEST(DetectLoopsTest,
   }
 }
 
-// Invoking many shared-header nests twice with a long straight-line section
-// between the calls must retire exited headers immediately between invocations
-// without retaining intervening instructions per header.
-TEST(DetectLoopsTest, RepeatedSharedHeaderNestsWithInterveningCodeStayBounded) {
-  constexpr unsigned kNests = 64;
-  constexpr unsigned kStraightLine = 4000;
-  for (bool between : {false, true}) {
-    SCOPED_TRACE(between ? "between" : "after");
+// A first-time out-of-range detour (same-object or cross-object) on the final
+// pass that returns to the loop body before the outer exit guard must stay
+// active instead of prematurely retiring the shared header.
+TEST(DetectLoopsTest,
+     FirstTimeDetourReturningMidBodyPreservesSharedHeaderNesting) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kInnerBranch = 0x108;
+  constexpr uint64_t kOuterBranch = 0x110;
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kHeader};
+
+  for (int mode = 0; mode < 3; ++mode) {
+    // mode 0: no detour (control)
+    // mode 1: same-code-object first-time detour (0x180) returning to 0x104
+    // mode 2: cross-code-object first-time detour (CO 1 0x180 -> CO 2 0x20)
+    //         returning to 0x104
+    SCOPED_TRACE(mode);
     std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
-    insts.reserve(2u * kNests * 10u + kStraightLine + 16u);
-    auto emit = [&](uint64_t co, uint64_t addr,
-                    rocprofiler_thread_trace_decoder_inst_category_t cat) {
+    auto add = [&](uint64_t co, uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
       auto& inst = insts.emplace_back();
       inst.pc = {addr, co};
       inst.category = cat;
       inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
       inst.duration = kDuration;
     };
-    auto emit_nests = [&]() {
-      uint64_t pc = 0x100;
-      for (unsigned h = 0; h < kNests; ++h, pc += 12) {
-        for (int outer = 0; outer < 2; ++outer) {
-          for (int inner = 0; inner < 2; ++inner) {
-            emit(kCodeObject, pc, kSalu);
-            emit(kCodeObject, pc + 4, inner ? kNext : kJump);
-          }
-          emit(kCodeObject, pc + 8, outer ? kNext : kJump);
-        }
-      }
-      emit(kCodeObject, pc, kJump);
-    };
-    auto emit_straight = [&]() {
-      uint64_t pc = 0x10000;
-      for (unsigned i = 0; i < kStraightLine; ++i, pc += 4)
-        emit(kCodeObject, pc, kSalu);
-      emit(kCodeObject, pc, kJump);
-    };
 
-    emit(kCodeObject + 1, 0, kJump);
-    emit_nests();
-    emit(kCodeObject + 1, 4, kJump);
-    if (between)
-      emit_straight();
-    else
-      emit_nests();
-    emit(kCodeObject + 1, 8, kJump);
-    if (between)
-      emit_nests();
-    else
-      emit_straight();
-    emit(kCodeObject + 1, 12, kSalu);
+    for (int outer = 0; outer < 2; ++outer) {
+      for (int inner = 0; inner < 3; ++inner) {
+        const bool detour = (mode > 0 && outer == 1 && inner == 2);
+        add(kCodeObject, kHeader, detour ? kJump : kNext);
+        if (detour) {
+          add(kCodeObject, 0x180, kJump);
+          if (mode == 2) add(kCodeObject + 1, 0x20, kJump);
+        }
+        add(kCodeObject, 0x104, inner == 2 ? kJump : kNext);
+        if (inner < 2) add(kCodeObject, kInnerBranch, kJump);
+      }
+      add(kCodeObject, 0x10c, outer ? kJump : kNext);
+      if (outer == 0) add(kCodeObject, kOuterBranch, kJump);
+    }
+    add(kCodeObject, 0x114, kSalu);
 
     rocprofiler_thread_trace_decoder_wave_t wave{};
     wave.instructions_array = insts.data();
     wave.instructions_size = insts.size();
 
     auto info = detect_loops(wave);
-    EXPECT_EQ(info.loops.size(), 2u * kNests);
+    if (mode != 1) ASSERT_EQ(info.loops.size(), 2u);
+    const DetectedLoop* inner_loop = nullptr;
+    const DetectedLoop* outer_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner_loop = &loop;
+      if (loop.back_edge == kOuter) outer_loop = &loop;
+    }
+    ASSERT_NE(inner_loop, nullptr);
+    ASSERT_NE(outer_loop, nullptr);
+    EXPECT_EQ(inner_loop->stats.iteration_count, 6u);
+    EXPECT_EQ(inner_loop->stats.total_inst_count, 16u);
+    EXPECT_EQ(outer_loop->stats.iteration_count, 2u);
+    EXPECT_EQ(outer_loop->stats.total_inst_count, 19u);
   }
+}
+
+// Invoking many shared-header nests twice with a long straight-line section
+// between the calls must keep dormant headers bounded instead of retaining
+// intervening instructions per header.
+TEST(DetectLoopsTest, RepeatedSharedHeaderNestsWithInterveningCodeStayBounded) {
+  constexpr unsigned kNests = 64;
+  constexpr unsigned kStraightLine = 20000;
+  struct MeasureResult {
+    size_t loops = 0;
+    long peak_rss_kib = 0;
+  };
+  auto measure = [&](bool between) -> MeasureResult {
+    int fds[2];
+    EXPECT_EQ(pipe(fds), 0);
+    std::fflush(nullptr);
+    pid_t pid = fork();
+    if (pid == 0) {
+      close(fds[0]);
+      std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+      insts.reserve(2u * kNests * 10u + kStraightLine + 16u);
+      auto emit = [&](uint64_t co, uint64_t addr,
+                      rocprofiler_thread_trace_decoder_inst_category_t cat) {
+        auto& inst = insts.emplace_back();
+        inst.pc = {addr, co};
+        inst.category = cat;
+        inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+        inst.duration = kDuration;
+      };
+      auto emit_nests = [&]() {
+        uint64_t pc = 0x100;
+        for (unsigned h = 0; h < kNests; ++h, pc += 12) {
+          for (int outer = 0; outer < 2; ++outer) {
+            for (int inner = 0; inner < 2; ++inner) {
+              emit(kCodeObject, pc, kSalu);
+              emit(kCodeObject, pc + 4, inner ? kNext : kJump);
+            }
+            emit(kCodeObject, pc + 8, outer ? kNext : kJump);
+          }
+        }
+        emit(kCodeObject, pc, kJump);
+      };
+      auto emit_straight = [&]() {
+        uint64_t pc = 0x10000;
+        for (unsigned i = 0; i < kStraightLine; ++i, pc += 4)
+          emit(kCodeObject, pc, kSalu);
+        emit(kCodeObject, pc, kJump);
+      };
+
+      emit(kCodeObject + 1, 0, kJump);
+      emit_nests();
+      emit(kCodeObject + 1, 4, kJump);
+      if (between)
+        emit_straight();
+      else
+        emit_nests();
+      emit(kCodeObject + 1, 8, kJump);
+      if (between)
+        emit_nests();
+      else
+        emit_straight();
+      emit(kCodeObject + 1, 12, kSalu);
+
+      rocprofiler_thread_trace_decoder_wave_t wave{};
+      wave.instructions_array = insts.data();
+      wave.instructions_size = insts.size();
+
+      auto info = detect_loops(wave);
+      struct rusage usage{};
+      getrusage(RUSAGE_SELF, &usage);
+      MeasureResult res{info.loops.size(), usage.ru_maxrss};
+      const auto* ptr = reinterpret_cast<const char*>(&res);
+      size_t rem = sizeof(res);
+      while (rem > 0) {
+        ssize_t n = write(fds[1], ptr, rem);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        ptr += n;
+        rem -= static_cast<size_t>(n);
+      }
+      close(fds[1]);
+      _exit(rem == 0 ? 0 : 1);
+    }
+    close(fds[1]);
+    MeasureResult res{};
+    EXPECT_GT(pid, 0);
+    if (pid > 0) {
+      auto* ptr = reinterpret_cast<char*>(&res);
+      size_t rem = sizeof(res);
+      while (rem > 0) {
+        ssize_t n = read(fds[0], ptr, rem);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        ptr += n;
+        rem -= static_cast<size_t>(n);
+      }
+      EXPECT_EQ(rem, 0u);
+      int status = 0;
+      pid_t w = -1;
+      do {
+        w = waitpid(pid, &status, 0);
+      } while (w < 0 && errno == EINTR);
+      EXPECT_EQ(w, pid);
+      EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    close(fds[0]);
+    return res;
+  };
+
+  const auto after = measure(false);
+  const auto between = measure(true);
+  EXPECT_EQ(after.loops, 2u * kNests);
+  EXPECT_EQ(between.loops, 2u * kNests);
+  // Pre-fix retention grows peak RSS by ~46 MiB when straight-line code sits
+  // between invocations; bounded dormant state stays well within 16 MiB.
+  EXPECT_LE(between.peak_rss_kib, after.peak_rss_kib + 16384)
+      << "after=" << after.peak_rss_kib
+      << " KiB, between=" << between.peak_rss_kib << " KiB";
 }
 
 }  // namespace

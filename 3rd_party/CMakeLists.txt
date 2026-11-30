@@ -46,6 +46,10 @@ endif()
 list(REMOVE_AT _ttd_sources ${_ttd_stitch_idx})
 list(INSERT _ttd_sources ${_ttd_stitch_idx} "${_ttd_patched_stitch}")
 set_target_properties(rocprof-trace-decoder-objects PROPERTIES SOURCES "${_ttd_sources}")
+target_include_directories(rocprof-trace-decoder-objects PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches")
+target_include_directories(rocprof-trace-decoder-static INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches")
 target_link_libraries(rocprof-trace-decoder-static INTERFACE pthread)
 set_target_properties(rocprof-trace-decoder PROPERTIES EXCLUDE_FROM_ALL FALSE)
 # Header-only interface for libmy_rocperf_tool.so, which uses trace_decoder_types.h

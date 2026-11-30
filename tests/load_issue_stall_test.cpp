@@ -2658,6 +2658,84 @@ TEST_F(
           << bad_second.err;
     }
   }
+
+  // 7. Unfilled {0, 0} indirect-jump target placeholder at the end of .text
+  //    clears the unexecuted OOB fall-through without failing (preserving the
+  //    partial wave and resuming at any later valid explicit PC), while a later
+  //    out-of-range explicit PC still fails even if an earlier category
+  //    mismatch stopped stitching early.
+  {
+    // (a) Unfilled {1, {0, 0}} after final instruction 0x200c (whose sequential
+    //     fall-through 0x2010 is OOB) with no later pc_info preserves the wave.
+    auto missing_target =
+        run_native("gfx942_two_texts", 9, [](WaveDataInternal& w) {
+          w.bIsComplete = false;
+          w.pc_infos = {{0, {0x200cu, 1}}, {1, {0, 0}}};
+          w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::SALU, 4, 0);
+        });
+    EXPECT_EQ(missing_target.exit_code, 0) << missing_target.err;
+    EXPECT_NE(
+        missing_target.out.find("\"addr\":\"0x200c\",\"inst\":\"s_endpgm\""),
+        std::string::npos)
+        << missing_target.out;
+    EXPECT_EQ(missing_target.err.find("0x2010"), std::string::npos)
+        << missing_target.err;
+
+    // (b) Unfilled {1, {0, 0}} followed by a later valid explicit PC at index 2
+    //     resumes attribution cleanly at index 2 (0x1000).
+    auto resume_after_gap =
+        run_native("gfx942_two_texts", 9, [](WaveDataInternal& w) {
+          w.bIsComplete = true;
+          w.pc_infos = {{0, {0x200cu, 1}}, {1, {0, 0}}, {2, {0x1000u, 1}}};
+          w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::SALU, 4, 0);
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+        });
+    EXPECT_EQ(resume_after_gap.exit_code, 0) << resume_after_gap.err;
+    EXPECT_NE(
+        resume_after_gap.out.find("\"addr\":\"0x200c\",\"inst\":\"s_endpgm\""),
+        std::string::npos)
+        << resume_after_gap.out;
+    EXPECT_NE(resume_after_gap.out.find("\"addr\":\"0x1000\""),
+              std::string::npos)
+        << resume_after_gap.out;
+
+    // (c) Unresolved raw PC {1, {0x1c, 0}} after final instruction 0x200c fails
+    //     on raw PC 0x1c without also blaming unexecuted OOB fall-through
+    //     0x2010.
+    auto raw_after_end =
+        run_native("gfx942_two_texts", 9, [](WaveDataInternal& w) {
+          w.bIsComplete = false;
+          w.pc_infos = {{0, {0x200cu, 1}}, {1, {0x1cu, 0}}};
+          w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::SALU, 4, 0);
+        });
+    EXPECT_EQ(raw_after_end.exit_code, 1) << raw_after_end.err;
+    EXPECT_NE(raw_after_end.err.find("unresolved raw PC 0x1c"),
+              std::string::npos)
+        << raw_after_end.err;
+    EXPECT_EQ(raw_after_end.err.find("0x2010"), std::string::npos)
+        << raw_after_end.err;
+
+    // (d) Category mismatch stopping stitching early at index 1 (s_branch at
+    //     0x04 mismatched by SALU) must still validate a later out-of-range
+    //     explicit PC {2, {0x3000, 1}} and fail with exit 1.
+    auto late_oob_after_mismatch =
+        run_native("gfx942_classifier", 9, [](WaveDataInternal& w) {
+          w.bIsComplete = true;
+          w.pc_infos = {{0, {0x00u, 1}}, {2, {0x3000u, 1}}};
+          w.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::SALU, 4, 0);
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+        });
+    EXPECT_EQ(late_oob_after_mismatch.exit_code, 1)
+        << late_oob_after_mismatch.err;
+    EXPECT_NE(late_oob_after_mismatch.err.find(
+                  "vaddr 0x3000 is outside every .text section"),
+              std::string::npos)
+        << late_oob_after_mismatch.err;
+  }
 }
 
 }  // namespace
