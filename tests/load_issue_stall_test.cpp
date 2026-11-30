@@ -1,0 +1,877 @@
+#include "load_issue_stall.h"
+
+#include "my_rocperf_tool/disassembler.h"
+#include "synthetic_wave.h"
+
+#include "gtest/gtest.h"
+
+#include "llvm/Support/Error.h"
+
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace my_rocperf_tool {
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr uint64_t kAddrVNop = 0x00;
+constexpr uint64_t kAddrSBranch = 0x04;
+constexpr uint64_t kAddrSCBranch = 0x08;
+constexpr uint64_t kAddrSEndpgm = 0x0c;
+
+std::string fixture_code_object_path(const std::string& name) {
+  return std::string(TEST_CODE_OBJECT_DIR) + "/" + name + ".o";
+}
+
+struct RunResult {
+  int exit_code = 0;
+  std::string out;
+  std::string err;
+};
+
+// Queries the ISA callback like rocprof-trace-decoder's CodeService does,
+// retrying once on OUT_OF_RESOURCES.
+rocprofiler_thread_trace_decoder_status_t query_isa(
+    rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata,
+    rocprofiler_thread_trace_decoder_pc_t target_pc,
+    uint64_t initial_buf_size = 64, bool retry_on_small_buf = true) {
+  std::string buf(initial_buf_size, '\0');
+  uint64_t mem_size = 0;
+  uint64_t isa_size = buf.size();
+  auto st = isa_cb(buf.data(), &mem_size, &isa_size, target_pc, userdata);
+  if (st == ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_OUT_OF_RESOURCES &&
+      retry_on_small_buf) {
+    buf.resize(isa_size);
+    st = isa_cb(buf.data(), &mem_size, &isa_size, target_pc, userdata);
+  }
+  return st;
+}
+
+// Reads the single-byte trace tag written into a synthetic .att file.
+std::string read_se_bytes(rocprof_trace_decoder_se_data_callback_t se_cb,
+                          void* userdata) {
+  uint8_t* buf = nullptr;
+  uint64_t size = 0;
+  uint64_t remaining = se_cb(&buf, &size, userdata);
+  if (remaining == 0 || !buf || size == 0) return {};
+  return std::string(reinterpret_cast<const char*>(buf), size);
+}
+
+class LoadIssueStallTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    std::string dir = ::testing::TempDir() + "load_issue_stall_test.XXXXXX";
+    ASSERT_NE(mkdtemp(dir.data()), nullptr) << std::strerror(errno);
+    root_ = dir;
+  }
+
+  void TearDown() override {
+    if (!root_.empty()) {
+      for (const auto& p : locked_paths_)
+        fs::permissions(p, fs::perms::owner_all);
+      fs::remove_all(root_);
+    }
+  }
+
+  void add_code_object(const std::string& prefix, uint64_t id,
+                       const std::string& fixture = "gfx942_classifier") {
+    auto dst = root_ / (prefix + "_gfx942_code_object_id_" +
+                        std::to_string(id) + ".out");
+    fs::copy_file(fixture_code_object_path(fixture), dst,
+                  fs::copy_options::overwrite_existing);
+  }
+
+  std::string add_trace(const std::string& prefix, uint64_t se,
+                        uint64_t dispatch, std::string_view contents) {
+    auto dst = root_ / (prefix + "_1_shader_engine_" + std::to_string(se) +
+                        "_" + std::to_string(dispatch) + ".att");
+    std::ofstream out(dst, std::ios::binary);
+    out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    EXPECT_TRUE(out.good()) << dst;
+    return dst.string();
+  }
+
+  RunResult invoke(ReportConfig cfg, const WaveAnalysisOptions& options,
+                   CliRunOptions run_options) {
+    RunResult res;
+    run_options.stdout_sink = [&](std::string_view s) { res.out += s; };
+    run_options.stderr_sink = [&](std::string_view s) { res.err += s; };
+    run_options.flush_stdout = [] {};
+    res.exit_code = run_cli(root_.string(), cfg, options, run_options);
+    return res;
+  }
+
+  fs::path root_;
+  std::vector<fs::path> locked_paths_;
+};
+
+ReportConfig static_json_config() {
+  ReportConfig cfg;
+  cfg.report = ReportKind::StaticInst;
+  cfg.aggregate = AggregateScope::All;
+  cfg.format = ReportFormat::Json;
+  return cfg;
+}
+
+WaveAnalysisOptions static_inst_options() {
+  WaveAnalysisOptions opts;
+  opts.detect_loops = false;
+  opts.inst_profile = InstProfileKind::Static;
+  opts.aggregate = AggregateScope::All;
+  return opts;
+}
+
+TEST_F(LoadIssueStallTest, TriggersDecoderClassifierInitPredicate) {
+  EXPECT_FALSE(triggers_decoder_classifier_init(""));
+  EXPECT_FALSE(triggers_decoder_classifier_init("v_nop"));
+  EXPECT_FALSE(triggers_decoder_classifier_init("v_add_f32 v0, v1, v2"));
+  EXPECT_FALSE(triggers_decoder_classifier_init("s_branch 0"));
+  EXPECT_FALSE(triggers_decoder_classifier_init("s_cbranch_scc0 0"));
+  EXPECT_FALSE(triggers_decoder_classifier_init("custom_branch_op"));
+
+  EXPECT_TRUE(triggers_decoder_classifier_init("s_endpgm"));
+  EXPECT_TRUE(triggers_decoder_classifier_init("s_nop 0"));
+  EXPECT_TRUE(triggers_decoder_classifier_init("s_barrier"));
+  EXPECT_TRUE(triggers_decoder_classifier_init("s_mov_b32 s0, 0"));
+  EXPECT_TRUE(
+      triggers_decoder_classifier_init("s_load_dwordx2 s[0:1], s[2:3], 0x0"));
+  EXPECT_TRUE(triggers_decoder_classifier_init("ds_read_b32 v0, v1"));
+  EXPECT_TRUE(
+      triggers_decoder_classifier_init("global_load_dword v0, v[1:2], off"));
+
+  // Verify the predicate against LLVM's actual disassembly of our fixture.
+  Disassembler disas;
+  auto err =
+      disas.add_code_object(1, fixture_code_object_path("gfx942_classifier"));
+  ASSERT_FALSE(static_cast<bool>(err)) << llvm::toString(std::move(err));
+  const auto* obj = disas.find_code_object(1);
+  ASSERT_NE(obj, nullptr);
+  EXPECT_FALSE(triggers_decoder_classifier_init(obj->text_at(kAddrVNop)));
+  EXPECT_FALSE(triggers_decoder_classifier_init(obj->text_at(kAddrSBranch)));
+  EXPECT_FALSE(triggers_decoder_classifier_init(obj->text_at(kAddrSCBranch)));
+  EXPECT_TRUE(triggers_decoder_classifier_init(obj->text_at(kAddrSEndpgm)));
+}
+
+TEST_F(LoadIssueStallTest, WarmupDoesNotStartParallelOnEmptyFirstTrace) {
+  add_code_object("run", 1);
+  add_trace("run", 0, 1, "");   // empty
+  add_trace("run", 1, 1, "1");  // initializes classifier
+  add_trace("run", 2, 1, "2");
+  add_trace("run", 3, 1, "3");
+  add_trace("run", 4, 1, "4");
+  add_trace("run", 5, 1, "5");
+
+  const auto main_tid = std::this_thread::get_id();
+  std::mutex mu;
+  std::condition_variable cv;
+  int active = 0;
+  int max_active = 0;
+  bool warmup_ran_on_main = true;
+  bool warmup_overlapped = false;
+
+  CliRunOptions run_opts;
+  run_opts.jobs = 4;
+  run_opts.decode_fn = [&](rocprof_trace_decoder_se_data_callback_t se_cb,
+                           rocprof_trace_decoder_trace_callback_t trace_cb,
+                           rocprof_trace_decoder_isa_callback_t isa_cb,
+                           void* userdata) {
+    const std::string tag = read_se_bytes(se_cb, userdata);
+    const bool is_warmup = tag.empty() || tag == "1";
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      active++;
+      max_active = std::max(max_active, active);
+      if (is_warmup) {
+        if (std::this_thread::get_id() != main_tid) warmup_ran_on_main = false;
+        if (active != 1) warmup_overlapped = true;
+      } else {
+        cv.notify_all();
+        cv.wait_for(lk, std::chrono::seconds(2),
+                    [&] { return max_active >= 2; });
+      }
+    }
+
+    if (!tag.empty()) {
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      WaveBuilder wb;
+      wb.inst(kAddrSEndpgm, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      active--;
+    }
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+  };
+
+  auto res = invoke(static_json_config(), static_inst_options(), run_opts);
+  EXPECT_EQ(res.exit_code, 0);
+  EXPECT_TRUE(warmup_ran_on_main);
+  EXPECT_FALSE(warmup_overlapped);
+  EXPECT_GE(max_active, 2);
+  EXPECT_NE(res.err.find("[summary] 6 trace(s), 5 waves, 5 instructions"),
+            std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("[summary] 1 of 6 trace(s) decoded no waves"),
+            std::string::npos)
+      << res.err;
+}
+
+TEST_F(LoadIssueStallTest,
+       WarmupDoesNotStartParallelOnVectorAndBranchOnlyTrace) {
+  add_code_object("run", 1);
+  add_trace("run", 0, 1, "vb");  // vector + branch only: does not init trie
+  add_trace("run", 1, 1, "init");
+  add_trace("run", 2, 1, "p2");
+  add_trace("run", 3, 1, "p3");
+  add_trace("run", 4, 1, "p4");
+  add_trace("run", 5, 1, "p5");
+
+  const auto main_tid = std::this_thread::get_id();
+  std::mutex mu;
+  std::condition_variable cv;
+  int active = 0;
+  int max_active = 0;
+  bool warmup_ran_on_main = true;
+  bool warmup_overlapped = false;
+
+  CliRunOptions run_opts;
+  run_opts.jobs = 4;
+  run_opts.decode_fn = [&](rocprof_trace_decoder_se_data_callback_t se_cb,
+                           rocprof_trace_decoder_trace_callback_t trace_cb,
+                           rocprof_trace_decoder_isa_callback_t isa_cb,
+                           void* userdata) {
+    const std::string tag = read_se_bytes(se_cb, userdata);
+    const bool is_warmup = (tag == "vb" || tag == "init");
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      active++;
+      max_active = std::max(max_active, active);
+      if (is_warmup) {
+        if (std::this_thread::get_id() != main_tid) warmup_ran_on_main = false;
+        if (active != 1) warmup_overlapped = true;
+      } else {
+        cv.notify_all();
+        cv.wait_for(lk, std::chrono::seconds(2),
+                    [&] { return max_active >= 2; });
+      }
+    }
+
+    WaveBuilder wb;
+    if (tag == "vb") {
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrVNop)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSBranch)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSCBranch)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      wb.inst(kAddrVNop, kValu)
+          .inst(kAddrSBranch, kNext)
+          .inst(kAddrSCBranch, kNext);
+    } else {
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      wb.inst(kAddrSEndpgm, kImmed);
+    }
+    auto w = wb.wave();
+    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      active--;
+    }
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+  };
+
+  auto res = invoke(static_json_config(), static_inst_options(), run_opts);
+  EXPECT_EQ(res.exit_code, 0);
+  EXPECT_TRUE(warmup_ran_on_main);
+  EXPECT_FALSE(warmup_overlapped);
+  EXPECT_GE(max_active, 2);
+  EXPECT_NE(res.err.find("[summary] 6 trace(s), 6 waves, 8 instructions"),
+            std::string::npos)
+      << res.err;
+}
+
+TEST_F(LoadIssueStallTest, WarmupDoesNotStartParallelOnFailedOrRetrylessTrace) {
+  add_code_object("run", 1);
+  add_trace("run", 0, 1, "dec_err");
+  add_trace("run", 1, 1, "unknown_co");
+  add_trace("run", 2, 1, "dur_fail");
+  add_trace("run", 3, 1, "small_buf");  // OUT_OF_RESOURCES without retry
+  add_trace("run", 4, 1, "init_retry");
+  add_trace("run", 5, 1, "p5");
+  add_trace("run", 6, 1, "p6");
+  add_trace("run", 7, 1, "p7");
+
+  const auto main_tid = std::this_thread::get_id();
+  std::mutex mu;
+  std::condition_variable cv;
+  int active = 0;
+  int max_active = 0;
+  bool warmup_ran_on_main = true;
+  bool warmup_overlapped = false;
+
+  CliRunOptions run_opts;
+  run_opts.jobs = 4;
+  run_opts.decode_fn = [&](rocprof_trace_decoder_se_data_callback_t se_cb,
+                           rocprof_trace_decoder_trace_callback_t trace_cb,
+                           rocprof_trace_decoder_isa_callback_t isa_cb,
+                           void* userdata) {
+    const std::string tag = read_se_bytes(se_cb, userdata);
+    const bool is_warmup =
+        (tag == "dec_err" || tag == "unknown_co" || tag == "dur_fail" ||
+         tag == "small_buf" || tag == "init_retry");
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      active++;
+      max_active = std::max(max_active, active);
+      if (is_warmup) {
+        if (std::this_thread::get_id() != main_tid) warmup_ran_on_main = false;
+        if (active != 1) warmup_overlapped = true;
+      } else {
+        cv.notify_all();
+        cv.wait_for(lk, std::chrono::seconds(2),
+                    [&] { return max_active >= 2; });
+      }
+    }
+
+    auto finish = [&](rocprofiler_thread_trace_decoder_status_t st) {
+      std::lock_guard<std::mutex> lk(mu);
+      active--;
+      return st;
+    };
+
+    if (tag == "dec_err") {
+      // Even if an instruction was queried before the decoder returned an
+      // error, the failed trace must not end warmup.
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      return finish(
+          ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_SHADER_DATA);
+    }
+    if (tag == "unknown_co") {
+      EXPECT_EQ(query_isa(isa_cb, userdata, {kAddrSEndpgm, 99}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      return finish(ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    }
+    if (tag == "dur_fail") {
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      WaveBuilder wb;
+      wb.at(kAddrSEndpgm, kImmed, 0, /*duration=*/2, /*stall=*/5);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return finish(ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    }
+    if (tag == "small_buf") {
+      EXPECT_EQ(
+          query_isa(isa_cb, userdata, pc(kAddrSEndpgm), /*initial_buf_size=*/2,
+                    /*retry_on_small_buf=*/false),
+          ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_OUT_OF_RESOURCES);
+      return finish(ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    }
+    if (tag == "init_retry") {
+      EXPECT_EQ(
+          query_isa(isa_cb, userdata, pc(kAddrSEndpgm), /*initial_buf_size=*/2,
+                    /*retry_on_small_buf=*/true),
+          ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    } else {
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    }
+    WaveBuilder wb;
+    wb.inst(kAddrSEndpgm, kImmed);
+    auto w = wb.wave();
+    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+    return finish(ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+  };
+
+  auto opts = static_inst_options();
+  opts.duration_check = DurationCheck::Error;
+  auto res = invoke(static_json_config(), opts, run_opts);
+  EXPECT_EQ(res.exit_code, 1);
+  EXPECT_TRUE(warmup_ran_on_main);
+  EXPECT_FALSE(warmup_overlapped);
+  EXPECT_GE(max_active, 2);
+  EXPECT_NE(res.err.find("[summary] 5 trace(s), 4 waves, 4 instructions"),
+            std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("[summary] 1 of 8 trace(s) failed to decode"),
+            std::string::npos)
+      << res.err;
+  EXPECT_NE(
+      res.err.find("[summary] 1 of 8 trace(s) name a code object their run"),
+      std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("[summary] 1 of 8 trace(s) rejected by "
+                         "--verify_trace_duration=error"),
+            std::string::npos)
+      << res.err;
+}
+
+TEST_F(LoadIssueStallTest, RealDecoderRejectsMalformedTracesWithoutAborting) {
+  add_code_object("run", 1);
+
+  struct Case {
+    const char* name;
+    std::string bytes;
+  };
+  const std::vector<Case> malformed_cases = {
+      {"ascii", "not an ATT trace\n"},
+      {"zeros", std::string(256, '\0')},
+      {"ones", std::string(256, '\xff')},
+  };
+
+  for (const auto& tc : malformed_cases) {
+    SCOPED_TRACE(tc.name);
+    // Use a fresh subdirectory per case so only one trace exists.
+    auto sub = root_ / tc.name;
+    fs::create_directories(sub);
+    fs::copy_file(fixture_code_object_path("gfx942_classifier"),
+                  sub / "run_gfx942_code_object_id_1.out");
+    auto att = sub / "run_1_shader_engine_0_1.att";
+    {
+      std::ofstream out(att, std::ios::binary);
+      out.write(tc.bytes.data(), static_cast<std::streamsize>(tc.bytes.size()));
+    }
+
+    std::string stdout_buf;
+    std::string stderr_buf;
+    CliRunOptions run_opts;
+    run_opts.jobs = 1;
+    run_opts.stdout_sink = [&](std::string_view s) { stdout_buf += s; };
+    run_opts.stderr_sink = [&](std::string_view s) { stderr_buf += s; };
+    run_opts.flush_stdout = [] {};
+
+    int rc = run_cli(sub.string(), static_json_config(), static_inst_options(),
+                     run_opts);
+    EXPECT_EQ(rc, 1);
+    EXPECT_EQ(stdout_buf, "[\n\n]\n");
+    EXPECT_NE(stderr_buf.find("error: " + att.string() +
+                              ": trace decoder failed ("
+                              "ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_"
+                              "INVALID_SHADER_DATA, status=4)\n"),
+              std::string::npos)
+        << stderr_buf;
+    EXPECT_NE(stderr_buf.find("[summary] 0 trace(s), 0 waves, 0 instructions"),
+              std::string::npos)
+        << stderr_buf;
+    EXPECT_NE(stderr_buf.find("[summary] 1 of 1 trace(s) failed to decode\n"),
+              std::string::npos)
+        << stderr_buf;
+    EXPECT_EQ(stderr_buf.find("decoded no waves"), std::string::npos)
+        << stderr_buf;
+  }
+
+  // Positive control: a 0-byte trace still succeeds with 0 waves.
+  {
+    auto empty_dir = root_ / "empty";
+    fs::create_directories(empty_dir);
+    fs::copy_file(fixture_code_object_path("gfx942_classifier"),
+                  empty_dir / "run_gfx942_code_object_id_1.out");
+    std::ofstream out(empty_dir / "run_1_shader_engine_0_1.att",
+                      std::ios::binary);
+    ASSERT_TRUE(out.good());
+    out.close();
+
+    std::string stdout_buf;
+    std::string stderr_buf;
+    CliRunOptions empty_opts;
+    empty_opts.jobs = 1;
+    empty_opts.stdout_sink = [&](std::string_view s) { stdout_buf += s; };
+    empty_opts.stderr_sink = [&](std::string_view s) { stderr_buf += s; };
+    empty_opts.flush_stdout = [] {};
+    int rc = run_cli(empty_dir.string(), static_json_config(),
+                     static_inst_options(), empty_opts);
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(stdout_buf, "[\n\n]\n");
+    EXPECT_NE(stderr_buf.find("[summary] 1 of 1 trace(s) decoded no waves"),
+              std::string::npos)
+        << stderr_buf;
+  }
+}
+
+TEST_F(LoadIssueStallTest, BadTraceBetweenGoodTracesPreservesGoodReports) {
+  add_code_object("run", 1);
+  add_trace("run", 0, 1, "good0");
+  const std::string bad_path = add_trace("run", 1, 1, "bad1");
+  add_trace("run", 2, 1, "good2");
+
+  auto make_decode_fn = [](bool delay_good) -> DecodeTraceFn {
+    return [delay_good](rocprof_trace_decoder_se_data_callback_t se_cb,
+                        rocprof_trace_decoder_trace_callback_t trace_cb,
+                        rocprof_trace_decoder_isa_callback_t isa_cb,
+                        void* userdata) {
+      const std::string tag = read_se_bytes(se_cb, userdata);
+      if (tag == "bad1") {
+        // Even if the decoder delivered a wave before failing, that wave must
+        // not leak into the report or summary counts.
+        WaveBuilder wb;
+        wb.inst(kAddrSEndpgm, kImmed);
+        auto w = wb.wave();
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_SHADER_DATA;
+      }
+      if (delay_good && tag == "good2") {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      WaveBuilder wb;
+      wb.inst(kAddrSEndpgm, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+  };
+
+  for (ReportFormat fmt :
+       {ReportFormat::Json, ReportFormat::Csv, ReportFormat::Text}) {
+    ReportConfig cfg = static_json_config();
+    cfg.format = fmt;
+
+    CliRunOptions serial_opts;
+    serial_opts.jobs = 1;
+    serial_opts.decode_fn = make_decode_fn(false);
+    auto serial = invoke(cfg, static_inst_options(), serial_opts);
+
+    CliRunOptions parallel_opts;
+    parallel_opts.jobs = 4;
+    parallel_opts.decode_fn = make_decode_fn(true);
+    auto parallel = invoke(cfg, static_inst_options(), parallel_opts);
+
+    EXPECT_EQ(serial.exit_code, 1);
+    EXPECT_EQ(parallel.exit_code, 1);
+    EXPECT_EQ(serial.out, parallel.out);
+    EXPECT_EQ(serial.err, parallel.err);
+
+    EXPECT_NE(serial.err.find("error: " + bad_path +
+                              ": trace decoder failed ("
+                              "ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_"
+                              "INVALID_SHADER_DATA, status=4)\n"),
+              std::string::npos)
+        << serial.err;
+    EXPECT_NE(serial.err.find(
+                  "[summary] 2 trace(s), 2 waves, 2 instructions decoded\n"),
+              std::string::npos)
+        << serial.err;
+    EXPECT_NE(serial.err.find("[summary] 1 of 3 trace(s) failed to decode\n"),
+              std::string::npos)
+        << serial.err;
+    if (fmt == ReportFormat::Json) {
+      EXPECT_NE(serial.out.find("\"se_id\":0"), std::string::npos)
+          << serial.out;
+      EXPECT_EQ(serial.out.find("\"se_id\":1"), std::string::npos)
+          << serial.out;
+      EXPECT_NE(serial.out.find("\"se_id\":2"), std::string::npos)
+          << serial.out;
+    } else if (fmt == ReportFormat::Text) {
+      EXPECT_NE(serial.out.find("SE=0"), std::string::npos) << serial.out;
+      EXPECT_EQ(serial.out.find("SE=1"), std::string::npos) << serial.out;
+      EXPECT_NE(serial.out.find("SE=2"), std::string::npos) << serial.out;
+    }
+  }
+
+  // In loop mode, a dispatch with a failed SE trace must not be declared
+  // loop-free.
+  ReportConfig loop_cfg;
+  loop_cfg.report = ReportKind::LoopSummary;
+  loop_cfg.aggregate = AggregateScope::All;
+  loop_cfg.format = ReportFormat::Text;
+  WaveAnalysisOptions loop_opts;
+  loop_opts.detect_loops = true;
+  CliRunOptions run_opts;
+  run_opts.jobs = 2;
+  run_opts.decode_fn = make_decode_fn(false);
+  auto loop_res = invoke(loop_cfg, loop_opts, run_opts);
+  EXPECT_EQ(loop_res.exit_code, 1);
+  EXPECT_EQ(loop_res.err.find("contained no loop"), std::string::npos)
+      << loop_res.err;
+}
+
+TEST_F(LoadIssueStallTest, DecoderInfoNotificationsAreOrderedAcrossWorkers) {
+  add_code_object("run", 1);
+  const std::string p0 = add_trace("run", 0, 1, "t0");
+  add_trace("run", 1, 1, "t1");
+  const std::string p2 = add_trace("run", 2, 1, "t2");
+  const std::string p3 = add_trace("run", 3, 1, "t3");
+
+  auto make_decode_fn = [](bool scramble) -> DecodeTraceFn {
+    return [scramble](rocprof_trace_decoder_se_data_callback_t se_cb,
+                      rocprof_trace_decoder_trace_callback_t trace_cb,
+                      rocprof_trace_decoder_isa_callback_t isa_cb,
+                      void* userdata) {
+      const std::string tag = read_se_bytes(se_cb, userdata);
+      if (scramble) {
+        if (tag == "t1")
+          std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        else if (tag == "t2")
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+
+      if (tag == "t0") {
+        auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_WAVE_INCOMPLETE;
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1,
+                 userdata);
+      } else if (tag == "t2") {
+        rocprofiler_thread_trace_decoder_info_t infos[] = {
+            ROCPROFILER_THREAD_TRACE_DECODER_INFO_NONE,
+            ROCPROFILER_THREAD_TRACE_DECODER_INFO_DATA_LOST,
+            ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE,
+            ROCPROFILER_THREAD_TRACE_DECODER_INFO_DATA_LOST,
+        };
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, infos, 4,
+                 userdata);
+      } else if (tag == "t3") {
+        auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE;
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1,
+                 userdata);
+      }
+
+      WaveBuilder wb;
+      wb.inst(kAddrSEndpgm, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+  };
+
+  CliRunOptions serial_opts;
+  serial_opts.jobs = 1;
+  serial_opts.decode_fn = make_decode_fn(false);
+  auto serial =
+      invoke(static_json_config(), static_inst_options(), serial_opts);
+
+  CliRunOptions parallel_opts;
+  parallel_opts.jobs = 4;
+  parallel_opts.decode_fn = make_decode_fn(true);
+  auto parallel =
+      invoke(static_json_config(), static_inst_options(), parallel_opts);
+
+  EXPECT_EQ(serial.exit_code, 0);
+  EXPECT_EQ(parallel.exit_code, 0);
+  EXPECT_EQ(serial.out, parallel.out);
+  EXPECT_EQ(serial.err, parallel.err);
+
+  const std::string expected_err =
+      "WARNING: " + p0 + ": " +
+      rocprof_trace_decoder_get_info_string(
+          ROCPROFILER_THREAD_TRACE_DECODER_INFO_WAVE_INCOMPLETE) +
+      "\n"
+      "WARNING: " +
+      p2 + ": " +
+      rocprof_trace_decoder_get_info_string(
+          ROCPROFILER_THREAD_TRACE_DECODER_INFO_DATA_LOST) +
+      "\n"
+      "WARNING: " +
+      p2 + ": " +
+      rocprof_trace_decoder_get_info_string(
+          ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE) +
+      "\n"
+      "WARNING: " +
+      p3 + ": " +
+      rocprof_trace_decoder_get_info_string(
+          ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE) +
+      "\n"
+      "[summary] 4 trace(s), 4 waves, 4 instructions decoded\n";
+  EXPECT_EQ(serial.err, expected_err);
+
+  // All 4 traces (including partial waves) still appear in stdout.
+  for (int se = 0; se < 4; ++se) {
+    EXPECT_NE(serial.out.find("\"se_id\":" + std::to_string(se)),
+              std::string::npos)
+        << serial.out;
+  }
+}
+
+TEST_F(LoadIssueStallTest, OrdinaryCaptureKeepsExistingStderrAndReportNone) {
+  add_code_object("run", 1);
+  add_trace("run", 0, 1, "ok0");
+  add_trace("run", 1, 1, "ok1");
+
+  CliRunOptions run_opts;
+  run_opts.jobs = 2;
+  run_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
+                          rocprof_trace_decoder_trace_callback_t trace_cb,
+                          rocprof_trace_decoder_isa_callback_t isa_cb,
+                          void* userdata) {
+    EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    WaveBuilder wb;
+    wb.inst(kAddrSEndpgm, kImmed);
+    auto w = wb.wave();
+    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+  };
+
+  ReportConfig none_cfg;
+  none_cfg.report = ReportKind::None;
+  WaveAnalysisOptions opts;
+  opts.detect_loops = false;
+  auto res = invoke(none_cfg, opts, run_opts);
+  EXPECT_EQ(res.exit_code, 0);
+  EXPECT_TRUE(res.out.empty());
+  EXPECT_EQ(res.err, "[summary] 2 trace(s), 2 waves, 2 instructions decoded\n");
+}
+
+TEST_F(LoadIssueStallTest, ReportNoneEmitsZeroStdoutWithInfoAndDecoderError) {
+  add_code_object("run", 1);
+  const std::string p0 = add_trace("run", 0, 1, "info_ok");
+  const std::string p1 = add_trace("run", 1, 1, "err");
+
+  CliRunOptions run_opts;
+  run_opts.jobs = 2;
+  run_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t se_cb,
+                          rocprof_trace_decoder_trace_callback_t trace_cb,
+                          rocprof_trace_decoder_isa_callback_t isa_cb,
+                          void* userdata) {
+    const std::string tag = read_se_bytes(se_cb, userdata);
+    if (tag == "err") {
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR;
+    }
+    EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_DATA_LOST;
+    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1, userdata);
+    WaveBuilder wb;
+    wb.inst(kAddrSEndpgm, kImmed);
+    auto w = wb.wave();
+    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+  };
+
+  ReportConfig none_cfg;
+  none_cfg.report = ReportKind::None;
+  WaveAnalysisOptions opts;
+  opts.detect_loops = false;
+  auto res = invoke(none_cfg, opts, run_opts);
+  EXPECT_EQ(res.exit_code, 1);
+  EXPECT_TRUE(res.out.empty());
+  EXPECT_NE(res.err.find("WARNING: " + p0 + ": Data Lost:"), std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find(
+                "error: " + p1 +
+                ": trace decoder failed ("
+                "ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR, status=1)\n"),
+            std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("[summary] 1 trace(s), 1 waves, 1 instructions"),
+            std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("[summary] 1 of 2 trace(s) failed to decode\n"),
+            std::string::npos)
+      << res.err;
+}
+
+TEST_F(LoadIssueStallTest,
+       WarmupDoesNotStartParallelAfterCodeObjectLoadOrUnreadableFailure) {
+  // Run "a" has a corrupt code object, so its trace fails with CodeObjectLoad
+  // before reaching the decoder. Run "b" has an unreadable first trace (when
+  // not running as root), a valid warmup trace, and parallel traces.
+  {
+    std::ofstream bad_co(root_ / "a_gfx942_code_object_id_1.out",
+                         std::ios::binary);
+    bad_co << "not an ELF";
+  }
+  add_trace("a", 0, 1, "a0");
+
+  add_code_object("b", 1);
+  const std::string unreadable_path = add_trace("b", 0, 1, "unreadable");
+  fs::permissions(unreadable_path, fs::perms::none);
+  locked_paths_.push_back(unreadable_path);
+  // Check whether permissions actually block reading (e.g. non-root user).
+  const bool unreadable_enforced = !std::ifstream(unreadable_path).is_open();
+  if (!unreadable_enforced) {
+    fs::permissions(unreadable_path, fs::perms::owner_all);
+    // Keep it empty so it still does not initialize the classifier.
+    add_trace("b", 0, 1, "");
+  }
+  add_trace("b", 1, 1, "init");
+  add_trace("b", 2, 1, "p2");
+  add_trace("b", 3, 1, "p3");
+  add_trace("b", 4, 1, "p4");
+  add_trace("b", 5, 1, "p5");
+
+  const auto main_tid = std::this_thread::get_id();
+  std::mutex mu;
+  std::condition_variable cv;
+  int active = 0;
+  int max_active = 0;
+  bool warmup_ran_on_main = true;
+  bool warmup_overlapped = false;
+
+  CliRunOptions run_opts;
+  run_opts.jobs = 4;
+  run_opts.decode_fn = [&](rocprof_trace_decoder_se_data_callback_t se_cb,
+                           rocprof_trace_decoder_trace_callback_t trace_cb,
+                           rocprof_trace_decoder_isa_callback_t isa_cb,
+                           void* userdata) {
+    const std::string tag = read_se_bytes(se_cb, userdata);
+    const bool is_warmup = (tag.empty() || tag == "init");
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      active++;
+      max_active = std::max(max_active, active);
+      if (is_warmup) {
+        if (std::this_thread::get_id() != main_tid) warmup_ran_on_main = false;
+        if (active != 1) warmup_overlapped = true;
+      } else {
+        cv.notify_all();
+        cv.wait_for(lk, std::chrono::seconds(2),
+                    [&] { return max_active >= 2; });
+      }
+    }
+
+    if (!tag.empty()) {
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      WaveBuilder wb;
+      wb.inst(kAddrSEndpgm, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      active--;
+    }
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+  };
+
+  auto res = invoke(static_json_config(), static_inst_options(), run_opts);
+  EXPECT_EQ(res.exit_code, 1);
+  EXPECT_TRUE(warmup_ran_on_main);
+  EXPECT_FALSE(warmup_overlapped);
+  EXPECT_GE(max_active, 2);
+  EXPECT_NE(res.err.find("a code object of their run could not be loaded"),
+            std::string::npos)
+      << res.err;
+  if (unreadable_enforced) {
+    EXPECT_NE(res.err.find("1 of 7 trace(s) could not be read"),
+              std::string::npos)
+        << res.err;
+  }
+}
+
+}  // namespace
+}  // namespace my_rocperf_tool

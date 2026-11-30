@@ -32,6 +32,7 @@ function(add_test_code_object name mcpu)
   set(test_code_objects ${test_code_objects} "${obj}" PARENT_SCOPE)
 endfunction()
 add_test_code_object(gfx942 gfx942)
+add_test_code_object(gfx942_classifier gfx942)
 add_test_code_object(gfx950 gfx950)
 add_test_code_object(gfx1200 gfx1200)
 # The address changes match section names as assembled, before the rename.
@@ -46,6 +47,7 @@ add_custom_target(test_code_objects DEPENDS ${test_code_objects})
 add_executable(my_rocperf_tool_tests
     att_output_dir_test.cpp
     disassembler_test.cpp
+    load_issue_stall_test.cpp
     loop_detection_test.cpp
     inst_profile_test.cpp
     inst_report_test.cpp
@@ -56,5 +58,5 @@ add_executable(my_rocperf_tool_tests
 add_dependencies(my_rocperf_tool_tests test_code_objects)
 target_compile_definitions(my_rocperf_tool_tests PRIVATE
     TEST_CODE_OBJECT_DIR="${test_code_object_dir}")
-target_link_libraries(my_rocperf_tool_tests GTest::gtest_main my_rocperf_tool)
+target_link_libraries(my_rocperf_tool_tests GTest::gtest_main my_rocperf_tool load_issue_stall_runner)
 gtest_discover_tests(my_rocperf_tool_tests)
