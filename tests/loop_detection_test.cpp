@@ -2315,17 +2315,23 @@ TEST(DetectLoopsTest,
   constexpr uint64_t kHeader = 0x100;
   constexpr uint64_t kOuterLatch = 0x130;
 
-  for (int layout : {0, 1}) {
+  for (int layout : {0, 1, 2}) {
     // layout 0: helper at 0x114 after inner latch 0x110 (inside [0x100, 0x130])
     // layout 1: helper at 0x10c before inner latch 0x118 (inside [0x100,
     // 0x118])
-    const uint64_t kInnerLatch = layout == 0 ? 0x110 : 0x118;
+    // layout 2: inverted outer latch 0x118 < inner latch 0x130, helper at 0x10c
+    const uint64_t kInnerLatch =
+        layout == 0 ? 0x110 : (layout == 1 ? 0x118 : 0x130);
+    const uint64_t kOuter = layout == 2 ? 0x118 : kOuterLatch;
     const uint64_t kHelper = layout == 0 ? 0x114 : 0x10c;
     const BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
-    const BackEdge kOuter{kCodeObject, kOuterLatch, kHeader};
+    const BackEdge kOuterEdge{kCodeObject, kOuter, kHeader};
 
     for (bool epilogue_calls_helper : {false, true}) {
-      SCOPED_TRACE(std::string(layout == 0 ? "after-inner-" : "inside-inner-") +
+      SCOPED_TRACE(std::string(layout == 0
+                                   ? "after-inner-"
+                                   : (layout == 1 ? "inside-inner-"
+                                                  : "inverted-outer-")) +
                    (epilogue_calls_helper ? "helper" : "direct"));
       std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
       auto add = [&](uint64_t addr,
@@ -2358,7 +2364,7 @@ TEST(DetectLoopsTest,
       add(0x124, kSalu);
       add(0x128, kSalu);
       add(0x12c, kNext);
-      add(kOuterLatch, kJump);
+      add(kOuter, kJump);
       // Outer pass 2: two taken inner passes + early exit to epilogue (0x134).
       inner_pass();
       inner_pass();
@@ -2386,7 +2392,7 @@ TEST(DetectLoopsTest,
       const DetectedLoop* outer = nullptr;
       for (const auto& loop : info.loops) {
         if (loop.back_edge == kInner) inner = &loop;
-        if (loop.back_edge == kOuter) outer = &loop;
+        if (loop.back_edge == kOuterEdge) outer = &loop;
       }
       ASSERT_NE(inner, nullptr);
       ASSERT_NE(outer, nullptr);
@@ -2406,12 +2412,16 @@ TEST(
   constexpr uint64_t kHeader = 0x100;
   constexpr uint64_t kOuterGuard = 0x138;
 
-  for (int mode : {0, 1, 2, 3, 4}) {
+  for (int mode : {0, 1, 2, 3, 4, 5, 6}) {
     // 0: direct 0x11c -> 0x138 (standard latches 0x128/0x12c)
     // 1: different branch 0x124 -> 0x138 (standard latches 0x128/0x12c)
     // 2: cold trampoline 0x124 -> 0x130 -> 0x138 (standard latches 0x128/0x12c)
     // 3: different branch 0x124 -> 0x138 (inverted outer 0x110 < inner 0x128)
     // 4: direct 0x11c -> 0x138 (inverted outer 0x110 < inner 0x128)
+    // 5: cold trampoline 0x124 -> 0x130 -> 0x138 (inverted outer 0x110 < inner
+    //    0x128, inner trips 2 then 2)
+    // 6: cold trampoline 0x124 -> 0x130 -> 0x138 (inverted outer 0x110 < inner
+    //    0x128, variable inner trips 2 then 1 -> single taken inner edge)
     SCOPED_TRACE(mode);
     const uint64_t kInnerLatch = 0x128;
     const uint64_t kOuterLatch = (mode >= 3) ? 0x110 : 0x12c;
@@ -2448,8 +2458,8 @@ TEST(
     add(kOuterGuard + 4, kNext);
     add(kOuterGuard + 8, kJump);
     add(kOuterLatch, kJump);
-    inner_pass();
-    // Pass 4: final pass reaching kOuterGuard then exiting to 0x134.
+    if (mode != 6) inner_pass();
+    // Final pass reaching kOuterGuard then exiting to 0x134.
     add(0x100, kSalu);
     add(0x104, kJump);
     add(0x118, kSalu);
@@ -2459,7 +2469,7 @@ TEST(
       add(0x11c, kNext);
       add(0x120, kSalu);
       add(0x124, kJump);
-      if (mode == 2) add(0x130, kJump);
+      if (mode == 2 || mode == 5 || mode == 6) add(0x130, kJump);
     }
     add(kOuterGuard, kSalu);
     add(kOuterGuard + 4, kJump);
@@ -2478,7 +2488,7 @@ TEST(
     }
     ASSERT_NE(inner, nullptr);
     ASSERT_NE(outer, nullptr);
-    EXPECT_EQ(inner->stats.iteration_count, 4u);
+    EXPECT_EQ(inner->stats.iteration_count, mode == 6 ? 3u : 4u);
     EXPECT_EQ(outer->stats.iteration_count, 2u);
   }
 }

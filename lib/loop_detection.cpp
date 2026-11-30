@@ -130,8 +130,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
 
     llvm::DenseMap<BackEdge, llvm::SmallDenseSet<PcKey, 16>> taken_pass_pcs;
     llvm::DenseMap<HeaderKey, llvm::DenseSet<PcKey>> union_taken_pcs;
-    llvm::DenseMap<HeaderKey, llvm::DenseMap<PcKey, uint64_t>> max_taken_source;
     llvm::DenseMap<HeaderKey, llvm::DenseMap<PcKey, uint8_t>> taken_branch_cats;
+    llvm::DenseMap<BackEdge, std::pair<uint32_t, uint32_t>> taken_span_ord;
     llvm::DenseMap<HeaderKey, llvm::SmallDenseSet<EdgeKey, 16>>
         union_taken_edges;
     llvm::DenseMap<HeaderKey,
@@ -146,6 +146,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
     // between invocations.
     {
       llvm::DenseMap<HeaderKey, size_t> last_header_index;
+      llvm::DenseMap<HeaderKey, uint32_t> header_taken_ord;
 
       auto ingest_taken_span = [&](const BackEdge& edge,
                                    const HeaderKey& header,
@@ -153,12 +154,6 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
                                    size_t end_idx) {
         auto& pcs = taken_pass_pcs[edge];
         auto& u_pcs = union_taken_pcs[header];
-        auto& max_src = max_taken_source[header];
-        auto record_max_src = [&](const PcKey& pc_k) {
-          auto [ms_it, ms_ins] = max_src.try_emplace(pc_k, edge.source_addr);
-          if (!ms_ins && edge.source_addr > ms_it->second)
-            ms_it->second = edge.source_addr;
-        };
         if (start_idx) {
           std::optional<PcKey> last_pc;
           for (size_t k = *start_idx; k <= end_idx; ++k) {
@@ -167,7 +162,6 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
             const PcKey pc_k{rec.pc.code_object_id, rec.pc.address};
             pcs.insert(pc_k);
             u_pcs.insert(pc_k);
-            record_max_src(pc_k);
             if (rec.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP)
               taken_branch_cats[header][pc_k] |= 1u;
             else if (rec.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_NEXT)
@@ -186,7 +180,6 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         const PcKey src_pc{edge.code_object_id, edge.source_addr};
         pcs.insert(src_pc);
         u_pcs.insert(src_pc);
-        record_max_src(src_pc);
       };
 
       for (size_t i = 0; i < wave.instructions_size; ++i) {
@@ -204,6 +197,9 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         if (auto taken = back_edge_at(i)) {
           const HeaderKey header{taken->code_object_id, taken->target_addr};
           if (shared_header_set.count(header) != 0) {
+            const uint32_t ord = header_taken_ord[header]++;
+            auto [so_it, so_ins] = taken_span_ord.try_emplace(*taken, ord, ord);
+            if (!so_ins) so_it->second.second = ord;
             std::optional<size_t> start_idx;
             if (auto it = last_header_index.find(header);
                 it != last_header_index.end()) {
@@ -271,15 +267,85 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       PcKey probe_last_pc;
       llvm::SmallVector<PcKey, 4> probe_pcs;
     };
-    auto transitions_to_larger_edge = [&](const HeaderKey& header,
-                                          const PcKey& from_pc,
-                                          const PcKey& to_pc) -> bool {
-      const auto m_it = max_taken_source.find(header);
-      if (m_it == max_taken_source.end()) return false;
-      const auto from_it = m_it->second.find(from_pc);
-      const auto to_it = m_it->second.find(to_pc);
-      return from_it != m_it->second.end() && to_it != m_it->second.end() &&
-             to_it->second > from_it->second;
+    llvm::DenseMap<HeaderKey, llvm::DenseMap<EdgeKey, bool>> detour_guard_cache;
+    // Evaluates whether a cross-edge transition `from_pc -> to_pc` (absent from
+    // `taken_adj`, while `seen_exit` is empty) can enter a tentative exit-guard
+    // probe: rejects transitions back into an edge whose taken passes strictly
+    // bracket `from_pc`'s edge (e.g. an epilogue branching into an inner helper
+    // in standard or inverted layouts), and permits transitions out of a
+    // bracketing inner edge or into a strictly enclosing larger-source_addr
+    // edge.
+    auto can_probe_detour_guard = [&](const HeaderKey& header,
+                                      const PcKey& from_pc,
+                                      const PcKey& to_pc) -> bool {
+      auto& cache = detour_guard_cache[header];
+      if (auto c_it = cache.find({from_pc, to_pc}); c_it != cache.end())
+        return c_it->second;
+      const auto e_it = edges_by_header.find(header);
+      if (e_it == edges_by_header.end()) {
+        cache[{from_pc, to_pc}] = false;
+        return false;
+      }
+      llvm::SmallVector<BackEdge, 4> from_edges;
+      llvm::SmallVector<BackEdge, 4> to_edges;
+      uint64_t max_from_src = 0;
+      uint64_t max_to_src = 0;
+      for (const auto& edge : e_it->second) {
+        const auto t_it = taken_pass_pcs.find(edge);
+        if (t_it == taken_pass_pcs.end()) continue;
+        const bool in_from = t_it->second.count(from_pc) != 0;
+        const bool in_to = t_it->second.count(to_pc) != 0;
+        if (in_from && in_to) {
+          cache[{from_pc, to_pc}] = false;
+          return false;
+        }
+        if (in_from) {
+          from_edges.push_back(edge);
+          max_from_src = std::max(max_from_src, edge.source_addr);
+        }
+        if (in_to) {
+          to_edges.push_back(edge);
+          max_to_src = std::max(max_to_src, edge.source_addr);
+        }
+      }
+      if (from_edges.empty() || to_edges.empty()) {
+        cache[{from_pc, to_pc}] = false;
+        return false;
+      }
+      bool from_brackets_to = false;
+      bool to_brackets_from = false;
+      bool from_starts_before_to = false;
+      for (const auto& ef : from_edges) {
+        const auto sf = taken_span_ord.find(ef);
+        if (sf == taken_span_ord.end()) continue;
+        for (const auto& et : to_edges) {
+          const auto st = taken_span_ord.find(et);
+          if (st == taken_span_ord.end()) continue;
+          if (sf->second.first < st->second.first) from_starts_before_to = true;
+          if (st->second.first < sf->second.first &&
+              st->second.second > sf->second.second)
+            to_brackets_from = true;
+          if (sf->second.first < st->second.first &&
+              sf->second.second > st->second.second)
+            from_brackets_to = true;
+        }
+      }
+      bool to_in_own_body = false;
+      const rocprofiler_thread_trace_decoder_pc_t to_dec_pc{to_pc.second,
+                                                            to_pc.first};
+      for (const auto& et : to_edges) {
+        if (et.contains(to_dec_pc)) {
+          to_in_own_body = true;
+          break;
+        }
+      }
+      const bool ok = !to_brackets_from &&
+                      (from_brackets_to ||
+                       (from_starts_before_to &&
+                        (!in_header_range(header, to_pc) || to_in_own_body)) ||
+                       max_to_src > max_from_src);
+      cache[{from_pc, to_pc}] = ok;
+      return ok;
     };
     auto is_exit_guard_branch = [&](const HeaderKey& header, const PcKey& pc,
                                     uint8_t cat,
@@ -455,15 +521,19 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
             auto p_it = pending_exits.find(header);
             if (p_it == pending_exits.end() || p_it->second.probing_outside)
               continue;
-            const bool enclosing_rejoin =
-                p_it->second.seen_exit.empty() &&
-                transitions_to_larger_edge(header, p_it->second.last_taken_pc,
-                                           inst_key);
             const bool reachable =
                 taken_reachable(header, p_it->second.last_pc, inst_key) ||
                 (p_it->second.last_taken_pc != p_it->second.last_pc &&
                  taken_reachable(header, p_it->second.last_taken_pc, inst_key));
-            if (reachable || enclosing_rejoin) {
+            const bool detour_guard_candidate =
+                !reachable && p_it->second.seen_exit.empty() &&
+                can_probe_detour_guard(header, p_it->second.last_taken_pc,
+                                       inst_key);
+            const bool wake_now =
+                reachable || (detour_guard_candidate &&
+                              is_exit_guard_branch(header, inst_key,
+                                                   inst.category, next_pc));
+            if (wake_now) {
               auto& ps = pass_states[header];
               ps.pcs = std::move(p_it->second.pcs);
               ps.step = p_it->second.step;
@@ -478,6 +548,15 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
               }
               pending_exits.erase(p_it);
               just_woken.insert(header);
+            } else if (detour_guard_candidate) {
+              auto& pe = p_it->second;
+              pe.probing_outside = true;
+              pe.probe_last_pc = inst_key;
+              pe.probe_pcs.clear();
+              pe.probe_pcs.push_back(inst_key);
+              if (std::find(probing_headers.begin(), probing_headers.end(),
+                            header) == probing_headers.end())
+                probing_headers.push_back(header);
             }
           }
         }
