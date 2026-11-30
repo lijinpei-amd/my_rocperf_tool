@@ -539,5 +539,104 @@ TEST(DetectLoopsTest, SharedHeaderOuterBackEdgeClosesInnerEarlyExitPass) {
   EXPECT_EQ(outer_loop->stats.total_duration, 12u * kDuration);
 }
 
+// Shared-header nested loop whose out-of-line inner closing branch (0x110)
+// falls through to a transfer instruction (0x114) jumping to the outer closing
+// branch (0x108), with and without a {0, 0} CONTEXT record between the taken
+// inner back-edge (0x110) and the shared header (0x100) or between the
+// transfer block and outer closing branch:
+// - Executing 0x108 after 0x110 -> 0x114 already closed the inner pass must
+//   not count as an extra inner iteration (still 6 inner passes, 20 insts).
+// - A {0, 0} CONTEXT record between 0x110 (JUMP) and 0x100 must not split the
+//   enclosing outer loop (still 2 outer passes, 14 insts).
+TEST(DetectLoopsTest,
+     OutOfLineInnerLatchTransferAndContextGapPreserveBothLoopCounts) {
+  constexpr uint64_t kSharedHeader = 0x100;
+  constexpr uint64_t kToInnerLatch = 0x104;
+  constexpr uint64_t kOuterBranch = 0x108;
+  constexpr uint64_t kInnerBranch = 0x110;
+  constexpr uint64_t kTransferToOuter = 0x114;
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kSharedHeader};
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kSharedHeader};
+
+  for (int mode = 0; mode < 3; ++mode) {
+    SCOPED_TRACE(mode);
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, addr == 0 ? 0u : kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+      inst.duration = kDuration;
+    };
+
+    for (int outer = 0; outer < 2; ++outer) {
+      for (int inner = 0; inner < 3; ++inner) {
+        add(kSharedHeader, kSalu);
+        add(kToInnerLatch, kJump);
+        add(kInnerBranch, inner == 2 ? kNext : kJump);
+        if (mode == 1 && outer == 1 && inner == 0)
+          add(0, ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT);
+        if (inner == 2) {
+          add(kTransferToOuter, kJump);
+          if (mode == 2) add(0, ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT);
+        }
+      }
+      add(kOuterBranch, outer == 1 ? kNext : kJump);
+    }
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave);
+    const DetectedLoop* inner_loop = nullptr;
+    const DetectedLoop* outer_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner_loop = &loop;
+      if (loop.back_edge == kOuter) outer_loop = &loop;
+    }
+    ASSERT_NE(inner_loop, nullptr);
+    ASSERT_NE(outer_loop, nullptr);
+
+    EXPECT_EQ(inner_loop->stats.iteration_count, 6u);
+    EXPECT_EQ(inner_loop->stats.total_inst_count, 20u);
+    EXPECT_EQ(inner_loop->stats.total_duration, 20u * kDuration);
+
+    EXPECT_EQ(outer_loop->stats.iteration_count, 2u);
+    EXPECT_EQ(outer_loop->stats.total_inst_count, 14u);
+    EXPECT_EQ(outer_loop->stats.total_duration, 14u * kDuration);
+  }
+}
+
+// A capture starting mid-body (0x104) that exits early to 0x200 before ever
+// reaching the header (0x100) or closing branch (0x108), then re-enters at
+// 0x100 for two passes, still counts that initial partial pass (3 passes, 7
+// records, 28 cycles).
+TEST(DetectLoopsTest, InitialPartialMidBodyEarlyExitCountsBeforeReentry) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kMid = 0x104;
+  constexpr uint64_t kBranch = 0x108;
+  constexpr uint64_t kOutside = 0x200;
+  constexpr BackEdge kLoop{kCodeObject, kBranch, kHeader};
+
+  WaveBuilder builder;
+  builder.inst(kMid, kSalu)
+      .inst(kOutside, kSalu)
+      .inst(kHeader, kSalu)
+      .inst(kMid, kSalu)
+      .inst(kBranch, kJump)
+      .inst(kHeader, kSalu)
+      .inst(kMid, kSalu)
+      .inst(kBranch, kSalu);
+
+  auto info = detect_loops(builder.wave());
+  ASSERT_EQ(info.loops.size(), 1u);
+  EXPECT_EQ(info.loops[0].back_edge, kLoop);
+  EXPECT_EQ(info.loops[0].stats.iteration_count, 3u);
+  EXPECT_EQ(info.loops[0].stats.total_inst_count, 7u);
+  EXPECT_EQ(info.loops[0].stats.total_duration, 7u * kDuration);
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool

@@ -1218,7 +1218,7 @@ TEST_F(LoadIssueStallTest,
 }
 
 TEST_F(LoadIssueStallTest,
-       CodeObjectDecodeFailureInIsaCallbackAndReportLookupsPreservesHealthy) {
+       CodeObjectDecodeFailureInIsaAndWaveValidationPreservesHealthy) {
   constexpr uint64_t kValidAddr = 0x1000;
   constexpr uint64_t kBrokenAddr = 0x2000;
   add_code_object("run", 1, "gfx942_truncated_inst");
@@ -1226,7 +1226,7 @@ TEST_F(LoadIssueStallTest,
       (root_ / "run_gfx942_code_object_id_1.out").string();
   add_trace("run", 0, 1, "good0");
   const std::string isa_fail_path = add_trace("run", 1, 1, "isa_fail_recover");
-  const std::string cls_fail_path = add_trace("run", 2, 1, "classifier_fail");
+  const std::string wave_fail_path = add_trace("run", 2, 1, "wave_fail");
   add_trace("run", 3, 1, "good3");
 
   auto make_decode_fn = []() -> DecodeTraceFn {
@@ -1251,10 +1251,10 @@ TEST_F(LoadIssueStallTest,
         trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
         return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
       }
-      if (tag == "classifier_fail") {
-        // Queries only valid 0x1000 during decode, then delivers a wave
-        // referencing broken 0x2000 so InstProfile/WaveAnalysis classification
-        // (kind_at) hits the lazy decode error before report rendering.
+      if (tag == "wave_fail") {
+        // Queries only valid 0x1000 during ISA callbacks, then delivers a wave
+        // referencing broken 0x2000 so RECORD_WAVE's try_size_at validation
+        // catches the lazy decode error before WaveAnalysis or reporting.
         EXPECT_EQ(query_isa(isa_cb, userdata, {kValidAddr, 1}),
                   ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
         WaveBuilder wb;
@@ -1274,131 +1274,79 @@ TEST_F(LoadIssueStallTest,
     };
   };
 
-  CliRunOptions serial_opts;
-  serial_opts.jobs = 1;
-  serial_opts.decode_fn = make_decode_fn();
-  auto serial =
-      invoke(static_json_config(), static_inst_options(), serial_opts);
-
-  CliRunOptions parallel_opts;
-  parallel_opts.jobs = 4;
-  parallel_opts.decode_fn = make_decode_fn();
-  auto parallel =
-      invoke(static_json_config(), static_inst_options(), parallel_opts);
-
-  EXPECT_EQ(serial.exit_code, 1);
-  EXPECT_EQ(parallel.exit_code, 1);
-  EXPECT_EQ(serial.out, parallel.out);
-  EXPECT_EQ(serial.err, parallel.err);
-
   const std::string decode_reason =
       co_path +
       ": section .text[1] at vaddr 0x2000 offset 0x4: truncated instruction "
       "(decoded 8 bytes, remaining 4)";
-  const std::string expected_err =
-      "WARNING: " + isa_fail_path + ": " +
-      rocprof_trace_decoder_get_info_string(
-          ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE) +
-      "\n"
-      "error: " +
-      isa_fail_path + ": code object decode failed: " + decode_reason +
-      "\n"
-      "error: " +
-      cls_fail_path + ": code object decode failed: " + decode_reason +
-      "\n"
-      "[summary] 2 trace(s), 2 waves, 2 instructions decoded\n"
-      "[summary] 2 of 4 trace(s) failed to decode a code object\n";
-  EXPECT_EQ(serial.err, expected_err);
 
-  EXPECT_NE(serial.out.find("\"se_id\":0"), std::string::npos) << serial.out;
-  EXPECT_EQ(serial.out.find("\"se_id\":1"), std::string::npos) << serial.out;
-  EXPECT_EQ(serial.out.find("\"se_id\":2"), std::string::npos) << serial.out;
-  EXPECT_NE(serial.out.find("\"se_id\":3"), std::string::npos) << serial.out;
+  // Both ISA-callback and RECORD_WAVE lazy decode failures must behave
+  // identically across all report modes (before report selection or loop-free
+  // verdicts) and across worker counts.
+  for (ReportKind kind :
+       {ReportKind::StaticInst, ReportKind::DynamicInst,
+        ReportKind::LoopSummary, ReportKind::LoopDetail, ReportKind::None}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    ReportConfig cfg;
+    cfg.report = kind;
+    cfg.aggregate = AggregateScope::All;
+    cfg.format = ReportFormat::Json;
 
-  // Also verify LoopBodies propagation when a loop lands in broken .text[1]
-  // (with mfma_coexec off, WaveAnalysis does not classify loop instructions so
-  // LoopBodies::of is the first lookup into .text[1]).
-  ReportConfig loop_cfg;
-  loop_cfg.report = ReportKind::LoopDetail;
-  loop_cfg.aggregate = AggregateScope::All;
-  loop_cfg.format = ReportFormat::Json;
-  WaveAnalysisOptions loop_opts;
-  loop_opts.detect_loops = true;
-  loop_opts.aggregate = AggregateScope::All;
-  CliRunOptions loop_run_opts;
-  loop_run_opts.jobs = 2;
-  loop_run_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t se_cb,
-                               rocprof_trace_decoder_trace_callback_t trace_cb,
-                               rocprof_trace_decoder_isa_callback_t isa_cb,
-                               void* userdata) {
-    const std::string tag = read_se_bytes(se_cb, userdata);
-    EXPECT_EQ(query_isa(isa_cb, userdata, {kValidAddr, 1}),
-              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-    WaveBuilder wb;
-    if (tag == "classifier_fail") {
-      // Self-loop at broken 0x2000 exercises LoopBodies::of error propagation.
-      wb.at(kBrokenAddr, kJump, 0, 4).at(kBrokenAddr, kNext, 4, 4);
-    } else {
-      wb.at(kValidAddr, kJump, 0, 4).at(kValidAddr, kNext, 4, 4);
+    WaveAnalysisOptions opts;
+    opts.detect_loops =
+        (kind == ReportKind::LoopSummary || kind == ReportKind::LoopDetail);
+    opts.aggregate = AggregateScope::All;
+    if (kind == ReportKind::StaticInst)
+      opts.inst_profile = InstProfileKind::Static;
+    else if (kind == ReportKind::DynamicInst)
+      opts.inst_profile = InstProfileKind::Dynamic;
+
+    const std::string expected_err =
+        "WARNING: " + isa_fail_path + ": " +
+        rocprof_trace_decoder_get_info_string(
+            ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE) +
+        "\n"
+        "error: " +
+        isa_fail_path + ": code object decode failed: " + decode_reason +
+        "\n"
+        "error: " +
+        wave_fail_path + ": code object decode failed: " + decode_reason +
+        "\n"
+        "[summary] 2 trace(s), 2 waves, 2 instructions decoded" +
+        std::string(opts.detect_loops ? "; 0 loop instance(s) in 0 wave(s)"
+                                      : "") +
+        "\n"
+        "[summary] 2 of 4 trace(s) failed to decode a code object\n";
+
+    CliRunOptions serial_opts;
+    serial_opts.jobs = 1;
+    serial_opts.decode_fn = make_decode_fn();
+    auto serial = invoke(cfg, opts, serial_opts);
+
+    CliRunOptions parallel_opts;
+    parallel_opts.jobs = 4;
+    parallel_opts.decode_fn = make_decode_fn();
+    auto parallel = invoke(cfg, opts, parallel_opts);
+
+    EXPECT_EQ(serial.exit_code, 1);
+    EXPECT_EQ(parallel.exit_code, 1);
+    EXPECT_EQ(serial.out, parallel.out);
+    EXPECT_EQ(serial.err, parallel.err);
+    EXPECT_EQ(serial.err, expected_err);
+
+    if (kind == ReportKind::None) {
+      EXPECT_TRUE(serial.out.empty());
+    } else if (kind == ReportKind::StaticInst ||
+               kind == ReportKind::DynamicInst) {
+      EXPECT_NE(serial.out.find("\"se_id\":0"), std::string::npos)
+          << serial.out;
+      EXPECT_EQ(serial.out.find("\"se_id\":1"), std::string::npos)
+          << serial.out;
+      EXPECT_EQ(serial.out.find("\"se_id\":2"), std::string::npos)
+          << serial.out;
+      EXPECT_NE(serial.out.find("\"se_id\":3"), std::string::npos)
+          << serial.out;
     }
-    auto w = wb.wave();
-    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
-  };
-  auto loop_res = invoke(loop_cfg, loop_opts, loop_run_opts);
-  EXPECT_EQ(loop_res.exit_code, 1);
-  EXPECT_NE(loop_res.err.find("error: " + cls_fail_path +
-                              ": code object decode failed: " + decode_reason),
-            std::string::npos)
-      << loop_res.err;
-  EXPECT_NE(loop_res.err.find("[summary] 3 trace(s), 3 waves, 6 instructions"),
-            std::string::npos)
-      << loop_res.err;
-  EXPECT_NE(
-      loop_res.err.find("[summary] 1 of 4 trace(s) failed to decode a code"),
-      std::string::npos)
-      << loop_res.err;
-
-  // Also verify WaveAnalysis's classifier (kind_at) propagates decode errors
-  // independently of report rendering (ReportKind::None + contiguous
-  // MESSAGE+IMMED at broken 0x2000 invokes kind_at during barrier coalescing).
-  ReportConfig none_cfg;
-  none_cfg.report = ReportKind::None;
-  WaveAnalysisOptions none_opts;
-  none_opts.detect_loops = false;
-  CliRunOptions cls_run_opts;
-  cls_run_opts.jobs = 2;
-  cls_run_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t se_cb,
-                              rocprof_trace_decoder_trace_callback_t trace_cb,
-                              rocprof_trace_decoder_isa_callback_t isa_cb,
-                              void* userdata) {
-    const std::string tag = read_se_bytes(se_cb, userdata);
-    EXPECT_EQ(query_isa(isa_cb, userdata, {kValidAddr, 1}),
-              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-    WaveBuilder wb;
-    if (tag == "classifier_fail") {
-      wb.at(kBrokenAddr, kMessage, 0, 4).at(kBrokenAddr, kImmed, 4, 4);
-    } else {
-      wb.inst(kValidAddr, kImmed);
-    }
-    auto w = wb.wave();
-    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
-  };
-  auto cls_res = invoke(none_cfg, none_opts, cls_run_opts);
-  EXPECT_EQ(cls_res.exit_code, 1);
-  EXPECT_TRUE(cls_res.out.empty());
-  EXPECT_NE(cls_res.err.find("error: " + cls_fail_path +
-                             ": code object decode failed: " + decode_reason),
-            std::string::npos)
-      << cls_res.err;
-  EXPECT_NE(cls_res.err.find("[summary] 3 trace(s), 3 waves, 3 instructions"),
-            std::string::npos)
-      << cls_res.err;
-  EXPECT_NE(
-      cls_res.err.find("[summary] 1 of 4 trace(s) failed to decode a code"),
-      std::string::npos)
-      << cls_res.err;
+  }
 }
 
 TEST_F(LoadIssueStallTest,
@@ -1671,60 +1619,129 @@ TEST_F(LoadIssueStallTest,
   add_trace("run", 0, 1, "lookahead_ok");
   const std::string bad_exec_path = add_trace("run", 1, 1, "executed_oob");
 
-  // First check: trace 0 alone with speculative lookahead past final s_endpgm
-  // (plus a CONTEXT {0, 0} record as in CWSR captures like mi300_pc2) succeeds
-  // cleanly (exit 0, 1 wave, 1 instruction).
+  // First check: a partial trace mixing (a) a completed wave with speculative
+  // lookahead past final s_endpgm + CONTEXT {0, 0}, (b) an incomplete wave
+  // emitting WAVE_INCOMPLETE + a WAVE_NOT_FINISHED (>= INST_LAST) {0, 0} tail
+  // with no OOB lookup of its own, and (c) a mid-run partial wave with leading
+  // unattributed SALU {0, 0} records that finishes cleanly at final s_endpgm
+  // with one harmless lookahead, must succeed across all report modes.
   {
     auto lookahead_dir = root_ / "lookahead_only";
     fs::create_directories(lookahead_dir);
     fs::copy_file(fixture_code_object_path("gfx942_classifier"),
                   lookahead_dir / "run_gfx942_code_object_id_1.out");
-    std::ofstream(lookahead_dir / "run_1_shader_engine_0_1.att",
-                  std::ios::binary)
-        << "ok";
+    const auto trace_path = lookahead_dir / "run_1_shader_engine_0_1.att";
+    std::ofstream(trace_path, std::ios::binary) << "ok";
 
-    std::string out, err;
-    CliRunOptions opts;
-    opts.jobs = 1;
-    opts.stdout_sink = [&](std::string_view s) { out += s; };
-    opts.stderr_sink = [&](std::string_view s) { err += s; };
-    opts.flush_stdout = [] {};
-    opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
-                        rocprof_trace_decoder_trace_callback_t trace_cb,
-                        rocprof_trace_decoder_isa_callback_t isa_cb,
-                        void* userdata) {
-      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
-      // Speculative lookahead past the final s_endpgm returns INVALID_ARGUMENT
-      // without failing the trace.
-      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
-                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-      rocprofiler_thread_trace_decoder_inst_t insts[2]{};
-      insts[0].category = ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT;
-      insts[0].pc = {0, 0};
-      insts[1].category = kImmed;
-      insts[1].duration = 4;
-      insts[1].pc = pc(kAddrSEndpgm);
-      rocprofiler_thread_trace_decoder_wave_t w{};
-      w.instructions_size = 2;
-      w.instructions_array = insts;
-      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
-    };
-    int rc = run_cli(lookahead_dir.string(), static_json_config(),
-                     static_inst_options(), opts);
-    EXPECT_EQ(rc, 0);
-    EXPECT_EQ(err, "[summary] 1 trace(s), 1 waves, 1 instructions decoded\n");
-    EXPECT_NE(out.find("s_endpgm"), std::string::npos) << out;
+    for (ReportKind kind :
+         {ReportKind::StaticInst, ReportKind::LoopSummary, ReportKind::None}) {
+      SCOPED_TRACE(static_cast<int>(kind));
+      ReportConfig cfg;
+      cfg.report = kind;
+      cfg.aggregate = AggregateScope::All;
+      cfg.format = ReportFormat::Json;
+
+      WaveAnalysisOptions wopts;
+      wopts.detect_loops = (kind == ReportKind::LoopSummary);
+      wopts.aggregate = AggregateScope::All;
+      if (kind == ReportKind::StaticInst)
+        wopts.inst_profile = InstProfileKind::Static;
+
+      std::string out, err;
+      CliRunOptions opts;
+      opts.jobs = 1;
+      opts.stdout_sink = [&](std::string_view s) { out += s; };
+      opts.stderr_sink = [&](std::string_view s) { err += s; };
+      opts.flush_stdout = [] {};
+      opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
+                          rocprof_trace_decoder_trace_callback_t trace_cb,
+                          rocprof_trace_decoder_isa_callback_t isa_cb,
+                          void* userdata) {
+        // Wave 0: completed wave with CWSR CONTEXT {0, 0} + final s_endpgm
+        // lookahead past .text end.
+        EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                  ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        {
+          rocprofiler_thread_trace_decoder_inst_t insts[2]{};
+          insts[0].category = ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT;
+          insts[0].pc = {0, 0};
+          insts[1].category = kImmed;
+          insts[1].duration = 4;
+          insts[1].pc = pc(kAddrSEndpgm);
+          rocprofiler_thread_trace_decoder_wave_t w{};
+          w.instructions_size = 2;
+          w.instructions_array = insts;
+          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
+                   userdata);
+        }
+        // Wave 1: cutoff wave (WAVE_INCOMPLETE) ending in WAVE_NOT_FINISHED
+        // (category > INST_LAST) with no OOB lookup during this wave.
+        {
+          auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_WAVE_INCOMPLETE;
+          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1,
+                   userdata);
+          rocprofiler_thread_trace_decoder_inst_t insts[2]{};
+          insts[0].category = kValu;
+          insts[0].duration = 4;
+          insts[0].pc = pc(kAddrVNop);
+          insts[1].category = ROCPROFILER_THREAD_TRACE_DECODER_INST_LAST + 1;
+          insts[1].pc = {0, 0};
+          rocprofiler_thread_trace_decoder_wave_t w{};
+          w.instructions_size = 2;
+          w.instructions_array = insts;
+          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
+                   userdata);
+        }
+        // Wave 2: same-wave mid-run partial start (leading unattributed SALU
+        // {0, 0}) that finishes cleanly at final s_endpgm with one harmless
+        // speculative lookahead past .text end.
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        {
+          rocprofiler_thread_trace_decoder_inst_t insts[2]{};
+          insts[0].category = kSalu;
+          insts[0].duration = 4;
+          insts[0].pc = {0, 0};
+          insts[1].category = kImmed;
+          insts[1].duration = 4;
+          insts[1].pc = pc(kAddrSEndpgm);
+          rocprofiler_thread_trace_decoder_wave_t w{};
+          w.instructions_size = 2;
+          w.instructions_array = insts;
+          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
+                   userdata);
+        }
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      };
+      int rc = run_cli(lookahead_dir.string(), cfg, wopts, opts);
+      EXPECT_EQ(rc, 0);
+      EXPECT_NE(
+          err.find("WARNING: " + trace_path.string() + ": " +
+                   rocprof_trace_decoder_get_info_string(
+                       ROCPROFILER_THREAD_TRACE_DECODER_INFO_WAVE_INCOMPLETE)),
+          std::string::npos)
+          << err;
+      EXPECT_NE(err.find("[summary] 1 trace(s), 3 waves, 3 instructions"),
+                std::string::npos)
+          << err;
+      EXPECT_EQ(err.find("error:"), std::string::npos) << err;
+      if (kind == ReportKind::StaticInst)
+        EXPECT_NE(out.find("s_endpgm"), std::string::npos) << out;
+    }
     fs::remove_all(lookahead_dir);
   }
 
-  // Second check: an out-of-range ISA lookup for an executed instruction that
-  // the stitcher turns into STITCH_INCOMPLETE or a non-CONTEXT {0, 0} record
-  // (e.g. wrong ELF or removed final s_endpgm), or an executed out-of-range
-  // wave PC, must fail every report mode (and never declare the dispatch
-  // loop-free) while preserving healthy traces.
-  for (int mode = 0; mode < 3; ++mode) {
+  // Second check: an out-of-range ISA lookup tied to an unattributed executed
+  // instruction in the same wave (wrong ELF, missing final s_endpgm even
+  // without STITCH_INCOMPLETE, loop-end branch falling through to missing
+  // s_endpgm, or classic s_barrier pair followed by missing s_endpgm), or an
+  // executed out-of-range wave PC, must fail every report mode (and never
+  // declare the dispatch loop-free) while preserving healthy traces.
+  for (int mode = 0; mode < 5; ++mode) {
     SCOPED_TRACE(mode);
     for (ReportKind kind :
          {ReportKind::StaticInst, ReportKind::LoopSummary, ReportKind::None}) {
@@ -1758,14 +1775,33 @@ TEST_F(LoadIssueStallTest,
           if (mode == 0) {
             wb.inst(kOnePastTextEnd, kImmed);
           } else if (mode == 1) {
+            // Wrong ELF: OOB initial pc_info leaves wave records unattributed.
             auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE;
             trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1,
                      userdata);
-            wb.inst(kAddrSEndpgm, kImmed);
-          } else {
-            // Unattributed non-CONTEXT record (e.g. missing final s_endpgm on
-            // a wave where WAVE_INCOMPLETE preempts STITCH_INCOMPLETE).
+            wb.null_pc();
+          } else if (mode == 2) {
+            // Missing final s_endpgm: attributed last instruction followed by
+            // unattributed IMMED (even if WAVE_INCOMPLETE preempts
+            // STITCH_INCOMPLETE).
             wb.inst(kAddrSEndpgm, kImmed).null_pc();
+          } else if (mode == 3) {
+            // Taken branch at end of .text probed kOnePastTextEnd once
+            // benignly (followed by attributed target), then a second time
+            // when falling through to missing s_endpgm (count 2 > benign 1).
+            EXPECT_EQ(
+                query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+            wb.inst(kAddrSEndpgm, kJump)
+                .inst(kAddrVNop, kValu)
+                .inst(kAddrSEndpgm, kNext)
+                .null_pc();
+          } else {
+            // Classic s_barrier MESSAGE+IMMED pair at end of .text followed by
+            // unattributed missing s_endpgm after a single OOB probe.
+            wb.at(kAddrSEndpgm, kMessage, 0, 4)
+                .at(kAddrSEndpgm, kImmed, 4, 4)
+                .null_pc();
           }
         } else {
           wb.inst(kAddrSEndpgm, kImmed);
