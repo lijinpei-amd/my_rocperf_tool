@@ -215,6 +215,43 @@ inline bool is_skipped_category(InstCategory cat)
     };
     // Wave-scoped memoization for gfx12 barrier-wait lookahead: 0=active, 1=false, 2=true.
     std::unordered_map<WaitLookKey, uint8_t, WaitLookKeyHash> wait_lookahead_memo;
+    struct ImmedChainInfo
+    {
+        assemblyLinePtr end_la;
+        size_t min_req = 0;
+        size_t max_opt = 0;
+    };
+    struct RunEndKey
+    {
+        uint64_t coid;
+        uint64_t addr;
+        size_t end_idx;
+        bool operator==(const RunEndKey& o) const
+        {
+            return coid == o.coid && addr == o.addr && end_idx == o.end_idx;
+        }
+    };
+    struct RunEndKeyHash
+    {
+        size_t operator()(const RunEndKey& k) const noexcept
+        {
+            size_t h = std::hash<uint64_t>{}(k.coid);
+            h ^= std::hash<uint64_t>{}(k.addr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<size_t>{}(k.end_idx) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct RunEndCache
+    {
+        size_t min_checked_rank = ~size_t{0};
+        std::vector<size_t> true_ranks;  // sorted descending
+    };
+    std::unordered_map<pcinfo_t, ImmedChainInfo> immed_chain_cache;
+    std::unordered_map<RunEndKey, RunEndCache, RunEndKeyHash> run_end_cache;
+    bool immed_index_built = false;
+    std::vector<size_t> immed_next_stop;
+    std::vector<size_t> immed_rank;
+    std::vector<size_t> immed_idx_of_rank;
 
     auto explicit_pc_at = [&](int idx) -> std::optional<pcinfo_t>
     {
@@ -591,10 +628,36 @@ inline bool is_skipped_category(InstCategory cat)
                 {
                     return cur && cur->cat == InstCategory::IMMED && cur->line.find(\"s_barrier_wait\") == 0;
                 };
-                auto lookahead_inst_matches = [&](int inst2cat, InstCategory line2cat) -> bool
+                auto can_emit_msg = [](const assemblyLinePtr& cur) -> bool
                 {
-                    if (is_elaborate_match(inst2cat, line2cat)) return true;
-                    return gfxip == 12 && line2cat == InstCategory::V_MOV_B64 &&
+                    if (!cur || cur->cat != InstCategory::IMMED) return false;
+                    const auto& s = cur->line;
+                    if (s.find(\"s_barrier_wait\") == 0) return false;
+                    return s.find(\"s_endpgm\") == 0 || s.find(\"s_sendmsg\") == 0 ||
+                           s.find(\"s_ttrace\") == 0 || s.find(\"s_barrier\") == 0 ||
+                           s.find(\"s_wakeup_barrier\") == 0;
+                };
+                auto is_msg_only_gfx12 = [](const assemblyLinePtr& cur) -> bool
+                {
+                    if (!cur || cur->cat != InstCategory::IMMED) return false;
+                    const auto& s = cur->line;
+                    return s.find(\"s_barrier_signal\") == 0 ||
+                           s.find(\"s_barrier_join\") == 0 ||
+                           s.find(\"s_sendmsg\") == 0;
+                };
+                auto is_plain_immed_code = [&](const assemblyLinePtr& cur) -> bool
+                {
+                    return cur && cur->cat == InstCategory::IMMED &&
+                           cur->line.find(\"s_endpgm\") != 0 &&
+                           !can_emit_msg(cur) && !is_msg_only_gfx12(cur);
+                };
+                auto lookahead_inst_matches = [&](int inst2cat, const assemblyLinePtr& cur) -> bool
+                {
+                    if (inst2cat == WaveInstCategory::MSG) return can_emit_msg(cur);
+                    if (gfxip == 12 && inst2cat == WaveInstCategory::IMMED && is_msg_only_gfx12(cur))
+                        return false;
+                    if (is_elaborate_match(inst2cat, cur->cat)) return true;
+                    return gfxip == 12 && cur->cat == InstCategory::V_MOV_B64 &&
                            inst2cat == WaveInstCategory::VALU;
                 };
                 auto anchor_matches = [&](pcinfo_t anchor, pcinfo_t la_addr) -> bool
@@ -625,13 +688,96 @@ inline bool is_skipped_category(InstCategory cat)
                            s.find(\"s_swappc\") == 0 || s.find(\"s_swap_pc\") == 0 ||
                            s.find(\"s_call\") == 0 || s.find(\"s_rfe\") == 0;
                 };
+                if (!immed_index_built)
+                {
+                    immed_index_built = true;
+                    const size_t n_inst = wave.instructions.size();
+                    std::vector<uint8_t> has_pc(n_inst, 0);
+                    for (size_t i = 0; i < n_inst; ++i)
+                        if (bValid(wave.instructions.at(i).pc)) has_pc[i] = 1;
+                    for (const auto& entry : wave.pc_infos)
+                        if (entry.first < n_inst) has_pc[entry.first] = 1;
+                    immed_rank.assign(n_inst + 1, 0);
+                    immed_idx_of_rank.clear();
+                    for (size_t i = 0; i < n_inst; ++i)
+                    {
+                        const bool is_im = wave.instructions.at(i).category == WaveInstCategory::IMMED;
+                        immed_rank[i + 1] = immed_rank[i] + (is_im ? 1 : 0);
+                        if (is_im) immed_idx_of_rank.push_back(i);
+                    }
+                    immed_next_stop.assign(n_inst, n_inst);
+                    size_t stop = n_inst;
+                    for (size_t i = n_inst; i-- > 0;)
+                    {
+                        immed_next_stop[i] = stop;
+                        const auto cat = wave.instructions.at(i).category;
+                        if ((cat != WaveInstCategory::IMMED && cat != WaveInstCategory::TRAP) || has_pc[i])
+                            stop = i;
+                    }
+                }
+                auto rank_to_token_idx = [&](size_t r, size_t end_idx) -> size_t
+                {
+                    return r >= immed_rank[end_idx] ? end_idx : immed_idx_of_rank[r];
+                };
+                auto get_immed_chain = [&](const assemblyLinePtr& start_la) -> ImmedChainInfo
+                {
+                    if (auto c_it = immed_chain_cache.find(start_la->addr); c_it != immed_chain_cache.end())
+                        return c_it->second;
+                    std::vector<assemblyLinePtr> chain_lines;
+                    std::unordered_map<pcinfo_t, bool> in_walk;
+                    assemblyLinePtr cur = start_la;
+                    ImmedChainInfo info{};
+                    for (;;)
+                    {
+                        if (!cur)
+                        {
+                            info = {nullptr, 0, 0};
+                            break;
+                        }
+                        if (auto c_it = immed_chain_cache.find(cur->addr); c_it != immed_chain_cache.end())
+                        {
+                            info = c_it->second;
+                            break;
+                        }
+                        if (!is_skipped_category(cur->cat) && !is_plain_immed_code(cur))
+                        {
+                            info = {cur, 0, 0};
+                            break;
+                        }
+                        if (!in_walk.emplace(cur->addr, true).second)
+                        {
+                            info = {nullptr, 0, 0};
+                            break;
+                        }
+                        chain_lines.push_back(cur);
+                        cur = next_code(cur, false);
+                    }
+                    for (size_t i = chain_lines.size(); i-- > 0;)
+                    {
+                        const auto& ln = chain_lines[i];
+                        if (is_skipped_category(ln->cat))
+                        {}
+                        else if (is_opt_wait(ln))
+                            info.max_opt++;
+                        else
+                            info.min_req++;
+                        immed_chain_cache[ln->addr] = info;
+                    }
+                    return info;
+                };
                 struct WaitFrame
                 {
                     WaitLookKey key;
+                    bool is_chain = false;
                     bool has_alt = false;
                     size_t alt_idx = 0;
                     assemblyLinePtr alt_la = nullptr;
                     bool alt_check_anchor = false;
+                    RunEndKey rc_key{};
+                    assemblyLinePtr rc_end_la = nullptr;
+                    size_t rc_cur_rank = 0;
+                    size_t rc_lo_rank = 0;
+                    size_t rc_hi_rank = 0;
                 };
                 std::vector<WaitFrame> frames;
                 size_t idx = static_cast<size_t>(inst_index);
@@ -700,19 +846,139 @@ inline bool is_skipped_category(InstCategory cat)
                                 have_result = true;
                             }
                         }
+                        else if (is_plain_immed_code(la) &&
+                                 wave.instructions.at(idx).category == WaveInstCategory::IMMED)
+                        {
+                            const size_t end_idx = immed_next_stop[idx];
+                            const size_t r_base = immed_rank[idx];
+                            const size_t avail = immed_rank[end_idx] - r_base;
+                            const ImmedChainInfo chain = get_immed_chain(la);
+                            bool anchor_resolved = false;
+                            if (end_idx < wave.instructions.size() &&
+                                has_any_explicit_pc(static_cast<int>(end_idx)))
+                            {
+                                if (auto anchor = explicit_pc_at(static_cast<int>(end_idx)))
+                                {
+                                    size_t min_a = 0;
+                                    size_t max_a = 0;
+                                    assemblyLinePtr cur = la;
+                                    while (cur && cur != chain.end_la)
+                                    {
+                                        while (cur && cur != chain.end_la && is_skipped_category(cur->cat))
+                                            cur = next_code(cur, false);
+                                        if (!cur || cur == chain.end_la) break;
+                                        if (anchor_matches(*anchor, cur->addr))
+                                        {
+                                            anchor_resolved = true;
+                                            result = (min_a <= avail && avail <= min_a + max_a);
+                                            it->second = result ? 2 : 1;
+                                            have_result = true;
+                                            break;
+                                        }
+                                        if (is_opt_wait(cur))
+                                            max_a++;
+                                        else
+                                            min_a++;
+                                        cur = next_code(cur, false);
+                                    }
+                                }
+                                else if (avail <= chain.min_req + chain.max_opt)
+                                {
+                                    anchor_resolved = true;
+                                    it->second = 2;
+                                    result = true;
+                                    have_result = true;
+                                }
+                            }
+                            if (!anchor_resolved)
+                            {
+                                if (avail < chain.min_req)
+                                {
+                                    it->second = 1;
+                                    result = false;
+                                    have_result = true;
+                                }
+                                else if (!chain.end_la)
+                                {
+                                    const bool at_wave_end =
+                                        end_idx >= wave.instructions.size() ||
+                                        wave.instructions.at(end_idx).category == WaveInstCategory::WAVE_NOT_FINISHED;
+                                    result = at_wave_end && avail <= chain.min_req + chain.max_opt;
+                                    it->second = result ? 2 : 1;
+                                    have_result = true;
+                                }
+                                else
+                                {
+                                    const size_t r_hi =
+                                        r_base + std::min(avail, chain.min_req + chain.max_opt);
+                                    const bool need_zero_alt = (chain.min_req == 0 && !check_anchor);
+                                    const size_t r_lo =
+                                        need_zero_alt ? (r_base + 1) : (r_base + chain.min_req);
+                                    if (r_lo > r_hi)
+                                    {
+                                        frames.push_back(WaitFrame{key});
+                                        la = chain.end_la;
+                                        check_anchor = false;
+                                        continue;
+                                    }
+                                    const RunEndKey rc_key{
+                                        chain.end_la->addr.code_object_id,
+                                        chain.end_la->addr.address, end_idx};
+                                    auto& rc = run_end_cache[rc_key];
+                                    if (rc.min_checked_rank == ~size_t{0})
+                                        rc.min_checked_rank = immed_rank[end_idx] + 1;
+                                    auto it_true = std::lower_bound(
+                                        rc.true_ranks.begin(), rc.true_ranks.end(), r_hi,
+                                        [](size_t a, size_t b) { return a > b; });
+                                    if (it_true != rc.true_ranks.end() && *it_true >= r_lo)
+                                    {
+                                        it->second = 2;
+                                        result = true;
+                                        have_result = true;
+                                    }
+                                    else if (rc.min_checked_rank <= r_lo)
+                                    {
+                                        if (need_zero_alt)
+                                        {
+                                            frames.push_back(WaitFrame{key});
+                                            la = chain.end_la;
+                                            check_anchor = false;
+                                            continue;
+                                        }
+                                        it->second = 1;
+                                        result = false;
+                                        have_result = true;
+                                    }
+                                    else
+                                    {
+                                        WaitFrame frame{key};
+                                        frame.is_chain = true;
+                                        frame.rc_key = rc_key;
+                                        frame.rc_end_la = chain.end_la;
+                                        frame.rc_lo_rank = r_lo;
+                                        frame.rc_hi_rank = r_hi;
+                                        frame.rc_cur_rank = rc.min_checked_rank - 1;
+                                        if (need_zero_alt)
+                                        {
+                                            frame.has_alt = true;
+                                            frame.alt_idx = idx;
+                                            frame.alt_la = chain.end_la;
+                                            frame.alt_check_anchor = false;
+                                        }
+                                        const size_t next_rank = frame.rc_cur_rank;
+                                        frames.push_back(std::move(frame));
+                                        idx = rank_to_token_idx(next_rank, end_idx);
+                                        la = chain.end_la;
+                                        check_anchor = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         else if (is_opt_wait(la))
                         {
                             auto after_wait = next_code(la, false);
-                            auto inst2cat = wave.instructions.at(idx).category;
-                            WaitFrame frame{key};
-                            if (inst2cat == WaveInstCategory::IMMED)
-                            {
-                                frame.has_alt = true;
-                                frame.alt_idx = idx + 1;
-                                frame.alt_la = after_wait;
-                                frame.alt_check_anchor = true;
-                            }
-                            frames.push_back(std::move(frame));
+                            frames.push_back(WaitFrame{key});
                             la = std::move(after_wait);
                             continue;
                         }
@@ -720,7 +986,7 @@ inline bool is_skipped_category(InstCategory cat)
                         {
                             auto inst2cat = wave.instructions.at(idx).category;
                             auto line2cat = la->cat;
-                            if (!lookahead_inst_matches(inst2cat, line2cat))
+                            if (!lookahead_inst_matches(inst2cat, la))
                             {
                                 it->second = 1;
                                 result = false;
@@ -811,7 +1077,55 @@ inline bool is_skipped_category(InstCategory cat)
                     while (!frames.empty())
                     {
                         WaitFrame& top = frames.back();
-                        if (result)
+                        if (top.is_chain)
+                        {
+                            auto& rc = run_end_cache[top.rc_key];
+                            if (top.rc_cur_rank < rc.min_checked_rank)
+                                rc.min_checked_rank = top.rc_cur_rank;
+                            if (result)
+                            {
+                                if (rc.true_ranks.empty() || rc.true_ranks.back() > top.rc_cur_rank)
+                                    rc.true_ranks.push_back(top.rc_cur_rank);
+                                else if (std::find(rc.true_ranks.begin(), rc.true_ranks.end(), top.rc_cur_rank) ==
+                                         rc.true_ranks.end())
+                                {
+                                    rc.true_ranks.push_back(top.rc_cur_rank);
+                                    std::sort(rc.true_ranks.begin(), rc.true_ranks.end(),
+                                              [](size_t a, size_t b) { return a > b; });
+                                }
+                            }
+                            if (result && top.rc_cur_rank >= top.rc_lo_rank && top.rc_cur_rank <= top.rc_hi_rank)
+                            {
+                                wait_lookahead_memo[top.key] = 2;
+                                frames.pop_back();
+                            }
+                            else if (rc.min_checked_rank > top.rc_lo_rank)
+                            {
+                                top.rc_cur_rank = rc.min_checked_rank - 1;
+                                idx = rank_to_token_idx(top.rc_cur_rank, top.rc_key.end_idx);
+                                la = top.rc_end_la;
+                                check_anchor = true;
+                                have_result = false;
+                                break;
+                            }
+                            else if (top.has_alt)
+                            {
+                                top.is_chain = false;
+                                top.has_alt = false;
+                                idx = top.alt_idx;
+                                la = std::move(top.alt_la);
+                                check_anchor = top.alt_check_anchor;
+                                have_result = false;
+                                break;
+                            }
+                            else
+                            {
+                                wait_lookahead_memo[top.key] = 1;
+                                result = false;
+                                frames.pop_back();
+                            }
+                        }
+                        else if (result)
                         {
                             wait_lookahead_memo[top.key] = 2;
                             frames.pop_back();

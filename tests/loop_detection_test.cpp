@@ -2315,18 +2315,24 @@ TEST(DetectLoopsTest,
   constexpr uint64_t kHeader = 0x100;
   constexpr uint64_t kOuterLatch = 0x130;
 
-  for (int layout : {0, 1, 2, 3, 4}) {
+  for (int layout : {0, 1, 2, 3, 4, 5}) {
     // layout 0: helper at 0x114 after inner latch 0x110 (inside [0x100, 0x130])
     // layout 1: helper at 0x10c before inner latch 0x118 (inside [0x100,
     // 0x118])
     // layout 2: inverted outer latch 0x118 < inner latch 0x130, helper at 0x10c
     // layout 3: in-range JUMP epilogue at 0x134 before outer latch 0x138
     // layout 4: in-range fall-through SALU epilogue at 0x134 before outer 0x138
+    // layout 5: direct jump from outer_guard (0x11c) to in-range helper (0x124)
+    //           with inner latch 0x130 and outer latch 0x134 (no intermediate
+    //           unseen epilogue PC)
     const uint64_t kInnerLatch =
-        layout == 0 ? 0x110 : (layout == 2 ? 0x130 : 0x118);
+        layout == 0 ? 0x110 : ((layout == 2 || layout == 5) ? 0x130 : 0x118);
     const uint64_t kOuter =
-        layout == 2 ? 0x118 : (layout >= 3 ? 0x138 : kOuterLatch);
-    const uint64_t kHelper = layout == 0 ? 0x114 : 0x10c;
+        layout == 2
+            ? 0x118
+            : (layout == 5 ? 0x134 : (layout >= 3 ? 0x138 : kOuterLatch));
+    const uint64_t kHelper =
+        layout == 0 ? 0x114 : (layout == 5 ? 0x124 : 0x10c);
     const BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
     const BackEdge kOuterEdge{kCodeObject, kOuter, kHeader};
 
@@ -2349,34 +2355,36 @@ TEST(DetectLoopsTest,
         add(0x100, kSalu);
         add(0x104, kSalu);
         add(0x108, kNext);
-        if (layout == 0) add(0x10c, kJump);
+        if (layout == 0 || layout == 5) add(0x10c, kJump);
         add(kHelper, kSalu);
         add(kHelper + 4, kJump);
         add(kInnerLatch, kJump);
       };
+      const uint64_t kGuardBase = layout == 5 ? 0x110 : 0x120;
       // Outer pass 1: two taken inner passes + outer taken.
       inner_pass();
       inner_pass();
       add(0x100, kSalu);
       add(0x104, kSalu);
       add(0x108, kJump);
-      add(0x120, kSalu);
-      add(0x124, kSalu);
-      add(0x128, kSalu);
-      add(0x12c, kNext);
-      if (layout >= 3) add(0x130, kJump);
+      add(kGuardBase, kSalu);
+      add(kGuardBase + 4, kSalu);
+      add(kGuardBase + 8, kSalu);
+      add(kGuardBase + 12, kNext);
+      if (layout == 3 || layout == 4) add(0x130, kJump);
+      if (layout == 5) add(0x120, kJump);
       add(kOuter, kJump);
-      // Outer pass 2: two taken inner passes + early exit to epilogue (0x134).
+      // Outer pass 2: two taken inner passes + early exit.
       inner_pass();
       inner_pass();
       add(0x100, kSalu);
       add(0x104, kSalu);
       add(0x108, kJump);
-      add(0x120, kSalu);
-      add(0x124, kSalu);
-      add(0x128, kSalu);
-      add(0x12c, kJump);
-      add(0x134, layout == 4 ? kSalu : kJump);
+      add(kGuardBase, kSalu);
+      add(kGuardBase + 4, kSalu);
+      add(kGuardBase + 8, kSalu);
+      add(kGuardBase + 12, kJump);
+      if (layout != 5) add(0x134, layout == 4 ? kSalu : kJump);
       if (epilogue_calls_helper) {
         add(kHelper, kSalu);
         add(kHelper + 4, kNext);
@@ -2440,6 +2448,65 @@ TEST(DetectLoopsTest, UnseenInRangeColdPathAvoidsQuadraticReachability) {
       EXPECT_EQ(loop.stats.iteration_count, 3u);
     else if (loop.back_edge.source_addr == kHot + 4u * kPathLen + 4u)
       EXPECT_EQ(loop.stats.iteration_count, 2u);
+  }
+  // Without guarding taken_reachable on (!in_any_edge && in_taken_pc), each
+  // unseen cold-path PC runs a full BFS over the taken graph (~4M visits).
+  EXPECT_LE(detail::last_detect_loops_reachability_visits(), 64u);
+}
+
+// A dormant shared-header loop whose epilogue reuses a long previously taken
+// helper must cache the reachable set once per origin instead of repeating a
+// full BFS for every helper PC.
+TEST(DetectLoopsTest, DormantHeaderReusedHelperCachesReachabilityPerOrigin) {
+  constexpr uint64_t kPathLen = 2048;
+  constexpr uint64_t kPrefix = 4u;
+  constexpr uint64_t kLeave = 4u + 4u * kPathLen;
+  constexpr uint64_t kGuard = kLeave + 4u;
+  constexpr uint64_t kSuffix = kGuard + 4u;
+  constexpr uint64_t kInner = kSuffix + 4u * kPathLen;
+  constexpr uint64_t kOuter = kInner + 4u;
+
+  for (bool known : {false, true}) {
+    SCOPED_TRACE(known ? "known-helper" : "other-co-helper");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    insts.reserve(6u * kPathLen + 15u);
+    auto emit = [&](uint64_t pc,
+                    rocprofiler_thread_trace_decoder_inst_category_t cat,
+                    uint64_t co = kCodeObject) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {pc, co};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    for (int pass = 0; pass < 3; ++pass) {
+      emit(0, kSalu);
+      for (uint64_t b = 0; b < kPathLen; ++b) emit(kPrefix + 4u * b, kSalu);
+      emit(kLeave, kNext);
+      emit(kGuard, pass == 2 ? kJump : kNext);
+      if (pass != 2) {
+        for (uint64_t b = 0; b < kPathLen; ++b) emit(kSuffix + 4u * b, kSalu);
+        emit(kInner, pass == 0 ? kJump : kNext);
+        if (pass == 1) emit(kOuter, kJump);
+      }
+    }
+    emit(kOuter + 64u, kJump);
+    const uint64_t epilogue_co = known ? kCodeObject : (kCodeObject + 1u);
+    for (uint64_t b = 0; b < kPathLen; ++b)
+      emit(kPrefix + 4u * b, kSalu, epilogue_co);
+    emit(kLeave, kJump, epilogue_co);
+    emit(kOuter + 104u, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    EXPECT_EQ(info.loops.size(), known ? 3u : 2u);
+    // Caching the reachable set per origin performs at most one traversal of
+    // the taken graph (~kPathLen visits) instead of O(kPathLen^2) (~4M visits).
+    EXPECT_LE(detail::last_detect_loops_reachability_visits(),
+              4u * kPathLen + 64u);
   }
 }
 

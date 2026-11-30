@@ -14,6 +14,15 @@
 #include <vector>
 
 namespace my_rocperf_tool {
+namespace {
+thread_local uint64_t g_last_reachability_visits = 0;
+}  // namespace
+
+namespace detail {
+uint64_t last_detect_loops_reachability_visits() {
+  return g_last_reachability_visits;
+}
+}  // namespace detail
 
 WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
   return detect_loops(wave, /*wave_complete=*/true);
@@ -21,6 +30,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
 
 WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
                           bool wave_complete) {
+  g_last_reachability_visits = 0;
   WaveLoopInfo result;
   result.cu = wave.cu;
   result.simd = wave.simd;
@@ -370,7 +380,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       return false;
     };
     using ExitPassOrder = llvm::SmallVector<std::pair<PcKey, uint32_t>, 4>;
-    llvm::DenseMap<HeaderKey, llvm::DenseMap<EdgeKey, bool>> reach_cache;
+    llvm::DenseMap<HeaderKey, llvm::DenseMap<PcKey, llvm::DenseSet<PcKey>>>
+        reachable_from_cache;
     auto taken_reachable = [&](const HeaderKey& header, const PcKey& from_pc,
                                const PcKey& to_pc) -> bool {
       const auto u_it = union_taken_edges.find(header);
@@ -380,32 +391,26 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       if (adj_h == taken_adj.end()) return false;
       const auto start_it = adj_h->second.find(from_pc);
       if (start_it == adj_h->second.end()) return false;
-      auto& cache = reach_cache[header];
-      if (auto c_it = cache.find({from_pc, to_pc}); c_it != cache.end())
-        return c_it->second;
-      llvm::SmallDenseSet<PcKey, 16> visited;
-      llvm::SmallVector<PcKey, 16> worklist;
-      for (const PcKey& nxt : start_it->second) {
-        if (nxt == to_pc) {
-          cache[{from_pc, to_pc}] = true;
-          return true;
+      auto& by_origin = reachable_from_cache[header];
+      auto [r_it, inserted] = by_origin.try_emplace(from_pc);
+      if (inserted) {
+        auto& reachable = r_it->second;
+        llvm::SmallVector<PcKey, 16> worklist;
+        for (const PcKey& nxt : start_it->second) {
+          ++g_last_reachability_visits;
+          if (reachable.insert(nxt).second) worklist.push_back(nxt);
         }
-        if (visited.insert(nxt).second) worklist.push_back(nxt);
-      }
-      while (!worklist.empty()) {
-        const PcKey cur = worklist.pop_back_val();
-        auto cur_it = adj_h->second.find(cur);
-        if (cur_it == adj_h->second.end()) continue;
-        for (const PcKey& nxt : cur_it->second) {
-          if (nxt == to_pc) {
-            cache[{from_pc, to_pc}] = true;
-            return true;
+        while (!worklist.empty()) {
+          const PcKey cur = worklist.pop_back_val();
+          auto cur_it = adj_h->second.find(cur);
+          if (cur_it == adj_h->second.end()) continue;
+          for (const PcKey& nxt : cur_it->second) {
+            ++g_last_reachability_visits;
+            if (reachable.insert(nxt).second) worklist.push_back(nxt);
           }
-          if (visited.insert(nxt).second) worklist.push_back(nxt);
         }
       }
-      cache[{from_pc, to_pc}] = false;
-      return false;
+      return r_it->second.count(to_pc) != 0;
     };
 
     llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 4>> seen_exit;
@@ -577,24 +582,40 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         const auto up_it = union_taken_pcs.find(header);
         const bool in_taken_pc = up_it != union_taken_pcs.end() &&
                                  up_it->second.count(inst_key) != 0;
-        bool can_stay_outside = false;
-        if (!in_any_edge && in_taken_pc) {
-          const bool has_seen_exit = seen_exit.count(header) != 0;
-          const bool reachable_outside =
-              taken_reachable(header, ps.last_pc, inst_key) ||
-              (ps.last_taken_pc != ps.last_pc &&
-               taken_reachable(header, ps.last_taken_pc, inst_key));
-          const bool immediate_guard =
-              !has_seen_exit &&
-              is_exit_guard_branch(header, inst_key, inst.category, next_pc);
-          can_stay_outside = reachable_outside || immediate_guard;
-        }
-        const bool should_retire =
-            (!in_any_edge && !can_stay_outside) ||
-            (in_any_edge && !in_taken_pc &&
-             (ps.last_was_exit_guard ||
+        bool should_retire = false;
+        bool start_probe = false;
+        if (in_taken_pc) {
+          if (!in_any_edge || ps.last_was_exit_guard) {
+            const bool reachable_from_pass =
+                taken_reachable(header, ps.last_pc, inst_key) ||
+                (ps.last_taken_pc != ps.last_pc &&
+                 taken_reachable(header, ps.last_taken_pc, inst_key));
+            if (!reachable_from_pass) {
+              const bool has_seen_exit = seen_exit.count(header) != 0;
+              const bool guard_candidate =
+                  !has_seen_exit &&
+                  can_probe_detour_guard(header, ps.last_taken_pc, inst_key);
+              if (guard_candidate &&
+                  is_exit_guard_branch(header, inst_key, inst.category,
+                                       next_pc)) {
+                // Immediate 1-instruction exit guard confirmed.
+              } else if (has_seen_exit && in_any_edge &&
+                         can_probe_detour_guard(header, ps.last_taken_pc,
+                                                inst_key)) {
+                // Inner closing-branch fallthrough into an in-range outer
+                // guard stays active so Tier 1b records post_exit_pcs.
+              } else {
+                should_retire = true;
+                start_probe = guard_candidate;
+              }
+            }
+          }
+        } else {
+          should_retire =
+              !in_any_edge || ps.last_was_exit_guard ||
               inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP ||
-              inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED));
+              inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED;
+        }
         if (should_retire) {
           PendingExit& pe = pending_exits[header];
           pe.last_pc = ps.last_pc;
@@ -607,7 +628,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
           if (auto s_it = seen_exit.find(header); s_it != seen_exit.end()) {
             pe.seen_exit = std::move(s_it->second);
             seen_exit.erase(s_it);
-          } else if (!in_any_edge && in_taken_pc) {
+          } else if (start_probe) {
             pe.probing_outside = true;
             pe.probe_last_pc = inst_key;
             pe.probe_pcs.push_back(inst_key);

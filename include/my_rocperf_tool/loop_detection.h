@@ -101,6 +101,13 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave);
 WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
                           bool wave_complete);
 
+namespace detail {
+/// Number of graph-search edge expansions performed by `taken_reachable` during
+/// the current thread's most recent `detect_loops` call (for deterministic
+/// algorithmic-complexity testing without widening public result structs).
+uint64_t last_detect_loops_reachability_visits();
+}  // namespace detail
+
 }  // namespace my_rocperf_tool
 
 namespace llvm {
