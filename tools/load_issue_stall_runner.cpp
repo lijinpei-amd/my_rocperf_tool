@@ -146,6 +146,14 @@ struct trace_decoder_context {
   std::vector<EstimatedWaitSplit> estimated_wait_splits;
   std::unordered_map<EstimatedWaitKey, size_t, EstimatedWaitKeyHash>
       estimated_wait_split_index;
+  struct AmbiguousWaitGroup {
+    std::vector<rocprofiler_thread_trace_decoder_pc_t> pcs;
+    uint64_t occurrences = 0;
+  };
+  std::vector<AmbiguousWaitGroup> pending_wave_ambiguous_waits;
+  std::vector<AmbiguousWaitGroup> ambiguous_wait_groups;
+  std::unordered_map<EstimatedWaitKey, size_t, EstimatedWaitKeyHash>
+      ambiguous_wait_group_index;
   // Distinct non-NONE decoder INFO notifications in first-seen order.
   std::vector<rocprofiler_thread_trace_decoder_info_t> decoder_infos;
 
@@ -204,6 +212,7 @@ void on_stitch_wave_begin(int is_complete, void* userdata) {
   auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
   ctx.current_wave_complete = (is_complete != 0);
   ctx.pending_wave_estimated_splits.clear();
+  ctx.pending_wave_ambiguous_waits.clear();
 }
 
 void on_stitch_estimated_wait_split(
@@ -216,6 +225,16 @@ void on_stitch_estimated_wait_split(
   split.total_cycles = total_cycles;
   split.occurrences = 1;
   ctx.pending_wave_estimated_splits.push_back(std::move(split));
+}
+
+void on_stitch_ambiguous_wait(const rocprofiler_thread_trace_decoder_pc_t* pcs,
+                              size_t pc_count, void* userdata) {
+  auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
+  if (!pcs || pc_count < 2) return;
+  trace_decoder_context::AmbiguousWaitGroup group;
+  group.pcs.assign(pcs, pcs + pc_count);
+  group.occurrences = 1;
+  ctx.pending_wave_ambiguous_waits.push_back(std::move(group));
 }
 
 void on_stitch_required_isa_failure(rocprofiler_thread_trace_decoder_pc_t pc,
@@ -264,7 +283,8 @@ struct ScopedStitchProvenanceObserver {
       : prev_(my_rocperf_tool_set_stitch_provenance_observer(
             {&on_stitch_wave_begin, &on_stitch_required_isa_failure, &ctx})),
         prev_est_(my_rocperf_tool_set_stitch_estimated_wait_observer(
-            {&on_stitch_estimated_wait_split, &ctx})) {}
+            {&on_stitch_estimated_wait_split, &on_stitch_ambiguous_wait,
+             &ctx})) {}
   ~ScopedStitchProvenanceObserver() {
     my_rocperf_tool_set_stitch_estimated_wait_observer(prev_est_);
     my_rocperf_tool_set_stitch_provenance_observer(prev_);
@@ -348,6 +368,8 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
       ctx.current_wave_complete = true;
       auto wave_estimated_splits = std::move(ctx.pending_wave_estimated_splits);
       ctx.pending_wave_estimated_splits.clear();
+      auto wave_ambiguous_waits = std::move(ctx.pending_wave_ambiguous_waits);
+      ctx.pending_wave_ambiguous_waits.clear();
       ctx.wave_failed_isa_lookups.clear();
       if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
           ctx.code_object_decode_error || !trace_events || trace_size == 0) {
@@ -403,6 +425,17 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
           existing.occurrences += split.occurrences;
         } else {
           ctx.estimated_wait_splits.push_back(std::move(split));
+        }
+      }
+      for (auto& group : wave_ambiguous_waits) {
+        trace_decoder_context::EstimatedWaitKey key{group.pcs};
+        auto [it, inserted] = ctx.ambiguous_wait_group_index.emplace(
+            std::move(key), ctx.ambiguous_wait_groups.size());
+        if (!inserted) {
+          ctx.ambiguous_wait_groups[it->second].occurrences +=
+              group.occurrences;
+        } else {
+          ctx.ambiguous_wait_groups.push_back(std::move(group));
         }
       }
       break;
@@ -728,6 +761,24 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
              att_path.path, split.pcs.size(), split.total_cycles,
              split.occurrences, pc_list);
     }
+  }
+  for (const auto& group : decoder_ctx.ambiguous_wait_groups) {
+    std::string pc_list;
+    constexpr size_t kMaxListedPcs = 8;
+    const size_t show = std::min(group.pcs.size(), kMaxListedPcs);
+    for (size_t k = 0; k < show; ++k) {
+      if (k > 0) pc_list += ", ";
+      writef(pc_list, "0x{:x} (code_object={})", group.pcs[k].address,
+             group.pcs[k].code_object_id);
+    }
+    if (group.pcs.size() > kMaxListedPcs) {
+      writef(pc_list, ", ... (+{} more)", group.pcs.size() - kMaxListedPcs);
+    }
+    writef(summary.diagnostics,
+           "WARNING: {}: ambiguous IMMED wait-token assignment across {} "
+           "s_barrier_wait instructions ({}); per-PC wait/stall attribution is "
+           "an estimate\n",
+           att_path.path, group.pcs.size(), pc_list);
   }
   if (!code_object_decode_error &&
       parse_res != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS &&

@@ -56,9 +56,10 @@ extern \"C\"
 static thread_local my_rocperf_tool_stitch_provenance_observer_t
     g_my_rocperf_tool_stitch_observer{nullptr, nullptr, nullptr};
 static thread_local my_rocperf_tool_stitch_estimated_wait_observer_t
-    g_my_rocperf_tool_estimated_wait_observer{nullptr, nullptr};
+    g_my_rocperf_tool_estimated_wait_observer{nullptr, nullptr, nullptr};
 static thread_local uint64_t g_my_rocperf_tool_wait_lookahead_steps = 0;
 static thread_local uint64_t g_my_rocperf_tool_barrier_dedup_checks = 0;
+static thread_local uint64_t g_my_rocperf_tool_gfx9_align_states = 0;
 
 my_rocperf_tool_stitch_provenance_observer_t
 my_rocperf_tool_set_stitch_provenance_observer(
@@ -87,6 +88,11 @@ uint64_t my_rocperf_tool_last_stitch_barrier_dedup_checks(void)
 {
     return g_my_rocperf_tool_barrier_dedup_checks;
 }
+
+uint64_t my_rocperf_tool_last_stitch_gfx9_align_states(void)
+{
+    return g_my_rocperf_tool_gfx9_align_states;
+}
 }
 
 namespace
@@ -112,6 +118,13 @@ inline void notify_stitch_estimated_wait_split(const pcinfo_t* pcs, size_t count
             pcs, count, total_cycles, g_my_rocperf_tool_estimated_wait_observer.userdata);
 }
 
+inline void notify_stitch_ambiguous_wait(const pcinfo_t* pcs, size_t count)
+{
+    if (g_my_rocperf_tool_estimated_wait_observer.on_ambiguous_wait)
+        g_my_rocperf_tool_estimated_wait_observer.on_ambiguous_wait(
+            pcs, count, g_my_rocperf_tool_estimated_wait_observer.userdata);
+}
+
 inline bool is_skipped_category(InstCategory cat)
 {
     return cat == InstCategory::DONT_KNOW || cat == InstCategory::SKIP;
@@ -120,6 +133,16 @@ inline bool is_skipped_category(InstCategory cat)
 inline bool is_opt_wait_line(const assemblyLinePtr& cur)
 {
     return cur && cur->cat == InstCategory::IMMED && cur->line.find(\"s_barrier_wait\") == 0;
+}
+
+inline bool can_emit_msg_line(const assemblyLinePtr& cur)
+{
+    if (!cur || cur->cat != InstCategory::IMMED) return false;
+    const auto& s = cur->line;
+    if (s.find(\"s_barrier_wait\") == 0) return false;
+    return s.find(\"s_endpgm\") == 0 || s.find(\"s_sendmsg\") == 0 ||
+           s.find(\"s_ttrace\") == 0 || s.find(\"s_barrier\") == 0 ||
+           s.find(\"s_wakeup_barrier\") == 0;
 }
 
 inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
@@ -268,6 +291,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
     std::unordered_map<WaitLookKey, uint8_t, WaitLookKeyHash> gfx9_align_memo;
     g_my_rocperf_tool_wait_lookahead_steps = 0;
     g_my_rocperf_tool_barrier_dedup_checks = 0;
+    g_my_rocperf_tool_gfx9_align_states = 0;
     struct ImmedChainInfo
     {
         assemblyLinePtr end_la;
@@ -307,6 +331,66 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
     std::vector<size_t> immed_next_stop;
     std::vector<size_t> immed_rank;
     std::vector<size_t> immed_idx_of_rank;
+    struct AmbiguousSpanKey
+    {
+        uint64_t chain_id;
+        size_t end_idx;
+        bool operator==(const AmbiguousSpanKey& o) const
+        {
+            return chain_id == o.chain_id && end_idx == o.end_idx;
+        }
+    };
+    struct AmbiguousSpanKeyHash
+    {
+        size_t operator()(const AmbiguousSpanKey& k) const noexcept
+        {
+            size_t h = std::hash<uint64_t>{}(k.chain_id);
+            h ^= std::hash<size_t>{}(k.end_idx) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct AmbiguousRangeKey
+    {
+        uint64_t start_co;
+        uint64_t start_addr;
+        uint64_t stop_co;
+        uint64_t stop_addr;
+        bool has_stop;
+        bool operator==(const AmbiguousRangeKey& o) const
+        {
+            return start_co == o.start_co && start_addr == o.start_addr &&
+                   stop_co == o.stop_co && stop_addr == o.stop_addr &&
+                   has_stop == o.has_stop;
+        }
+    };
+    struct AmbiguousRangeKeyHash
+    {
+        size_t operator()(const AmbiguousRangeKey& k) const noexcept
+        {
+            size_t h = std::hash<uint64_t>{}(k.start_co);
+            h ^= std::hash<uint64_t>{}(k.start_addr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint64_t>{}(k.stop_co) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint64_t>{}(k.stop_addr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<bool>{}(k.has_stop) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    std::unordered_set<AmbiguousSpanKey, AmbiguousSpanKeyHash> reported_ambiguous_spans;
+    std::unordered_set<AmbiguousRangeKey, AmbiguousRangeKeyHash> reported_ambiguous_ranges;
+    struct Gfx9BarrierChainInfo
+    {
+        assemblyLinePtr end_la;
+        uint64_t chain_id = 0;
+        size_t count = 0;
+    };
+    uint64_t next_gfx9_barrier_chain_id = 1;
+    std::unordered_map<pcinfo_t, Gfx9BarrierChainInfo> gfx9_barrier_chain_cache;
+    std::unordered_map<RunEndKey, RunEndCache, RunEndKeyHash> gfx9_run_end_cache;
+    bool gfx9_index_built = false;
+    std::vector<size_t> gfx9_next_stop;
+    std::vector<size_t> gfx9_tok_rank;
+    std::vector<size_t> gfx9_tok_idx_of_rank;
+    std::vector<size_t> gfx9_pair_starts;
 
     auto explicit_pc_at = [&](int idx) -> std::optional<pcinfo_t>
     {
@@ -399,17 +483,118 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
 
     // Wave-scoped memoized iterative alignment check for gfx9 s_barrier
     // pairing when the next instruction in .text is also IMMED / GFX9_BARRIER.
-    // Verifies through the next explicit PC anchor, s_endpgm, or wave end with
-    // no depth or category-diversity cutoff.
+    // Collapses consecutive GFX9_BARRIER runs via [c - p, c] + monotonic
+    // RunEndCache so adjacent single-token barriers stay O(N) in states/memory,
+    // and verifies through the next explicit PC anchor, s_endpgm, or wave end
+    // with no depth or category-diversity cutoff.
+    auto get_gfx9_barrier_chain = [&](const assemblyLinePtr& start_la) -> Gfx9BarrierChainInfo
+    {
+        if (auto c_it = gfx9_barrier_chain_cache.find(start_la->addr); c_it != gfx9_barrier_chain_cache.end())
+            return c_it->second;
+        std::vector<assemblyLinePtr> chain_lines;
+        std::unordered_set<pcinfo_t> in_walk;
+        assemblyLinePtr cur = start_la;
+        Gfx9BarrierChainInfo info{};
+        for (;;)
+        {
+            if (!cur)
+            {
+                info = {nullptr, next_gfx9_barrier_chain_id++, 0};
+                break;
+            }
+            if (auto c_it = gfx9_barrier_chain_cache.find(cur->addr); c_it != gfx9_barrier_chain_cache.end())
+            {
+                info = c_it->second;
+                break;
+            }
+            if (!is_skipped_category(cur->cat) && cur->cat != InstCategory::GFX9_BARRIER)
+            {
+                info = {cur, next_gfx9_barrier_chain_id++, 0};
+                break;
+            }
+            if (!in_walk.insert(cur->addr).second)
+            {
+                info = {nullptr, next_gfx9_barrier_chain_id++, 0};
+                break;
+            }
+            chain_lines.push_back(cur);
+            cur = gfx9_next_code(cur, false);
+        }
+        for (size_t i = chain_lines.size(); i-- > 0;)
+        {
+            const auto& ln = chain_lines[i];
+            if (ln->cat == InstCategory::GFX9_BARRIER) info.count++;
+            gfx9_barrier_chain_cache[ln->addr] = info;
+        }
+        return info;
+    };
+
     auto gfx9_aligns = [&](size_t start_idx, assemblyLinePtr start_la) -> bool
     {
+        if (!gfx9_index_built)
+        {
+            gfx9_index_built = true;
+            const size_t n_inst = insts.size();
+            std::vector<uint8_t> has_pc(n_inst, 0);
+            for (size_t i = 0; i < n_inst; ++i)
+                if (bValid(insts.at(i).pc)) has_pc[i] = 1;
+            for (const auto& entry : wave.pc_infos)
+                if (entry.first < n_inst) has_pc[entry.first] = 1;
+            gfx9_tok_rank.assign(n_inst + 1, 0);
+            gfx9_tok_idx_of_rank.clear();
+            for (size_t i = 0; i < n_inst; ++i)
+            {
+                const auto cat = insts.at(i).category;
+                const bool is_btok = (cat == WaveInstCategory::MSG || cat == WaveInstCategory::IMMED);
+                gfx9_tok_rank[i + 1] = gfx9_tok_rank[i] + (is_btok ? 1 : 0);
+                if (is_btok) gfx9_tok_idx_of_rank.push_back(i);
+            }
+            const size_t n_tok = gfx9_tok_idx_of_rank.size();
+            gfx9_pair_starts.assign(n_tok + 1, 0);
+            for (size_t r = 0; r < n_tok; ++r)
+            {
+                bool pairable = false;
+                if (r + 1 < n_tok)
+                {
+                    const size_t t = gfx9_tok_idx_of_rank[r];
+                    const size_t t2 = gfx9_tok_idx_of_rank[r + 1];
+                    if (t2 == t + 1 && !has_pc[t2] &&
+                        insts.at(t).category == WaveInstCategory::MSG &&
+                        insts.at(t2).category == WaveInstCategory::IMMED &&
+                        insts.at(t2).time == insts.at(t).time + static_cast<int64_t>(insts.at(t).duration))
+                        pairable = true;
+                }
+                gfx9_pair_starts[r + 1] = gfx9_pair_starts[r] + (pairable ? 1 : 0);
+            }
+            gfx9_next_stop.assign(n_inst, n_inst);
+            size_t stop = n_inst;
+            for (size_t i = n_inst; i-- > 0;)
+            {
+                gfx9_next_stop[i] = stop;
+                const auto cat = insts.at(i).category;
+                if ((cat != WaveInstCategory::MSG && cat != WaveInstCategory::IMMED &&
+                     cat != WaveInstCategory::TRAP) ||
+                    has_pc[i])
+                    stop = i;
+            }
+        }
+        auto gfx9_rank_to_idx = [&](size_t r, size_t end_idx) -> size_t
+        {
+            return r >= gfx9_tok_rank[end_idx] ? end_idx : gfx9_tok_idx_of_rank[r];
+        };
         struct Gfx9Frame
         {
             WaitLookKey key;
+            bool is_chain = false;
             bool has_alt = false;
             size_t alt_idx = 0;
             assemblyLinePtr alt_la = nullptr;
             bool alt_check_anchor = false;
+            RunEndKey rc_key{};
+            assemblyLinePtr rc_end_la = nullptr;
+            size_t rc_cur_rank = 0;
+            size_t rc_lo_rank = 0;
+            size_t rc_hi_rank = 0;
         };
         std::vector<Gfx9Frame> frames;
         size_t idx = start_idx;
@@ -460,44 +645,182 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                     const auto line2cat = la->cat;
                     if (line2cat == InstCategory::GFX9_BARRIER)
                     {
-                        if (inst2cat == WaveInstCategory::MSG)
+                        if (inst2cat != WaveInstCategory::MSG && inst2cat != WaveInstCategory::IMMED)
                         {
-                            auto next_la = gfx9_next_code(la, false);
-                            Gfx9Frame frame{key};
-                            if (gfx9_barrier_can_pair_raw(idx, la->addr))
+                            it->second = 1;
+                            result = false;
+                            have_result = true;
+                        }
+                        else
+                        {
+                            const Gfx9BarrierChainInfo bchain = get_gfx9_barrier_chain(la);
+                            if (bchain.count >= 2)
                             {
-                                frame.has_alt = true;
-                                frame.alt_idx = idx + 1;
-                                frame.alt_la = next_la;
-                                frame.alt_check_anchor = true;
+                                const size_t end_idx = gfx9_next_stop[idx];
+                                const size_t r_base = gfx9_tok_rank[idx];
+                                const size_t r_end = gfx9_tok_rank[end_idx];
+                                const size_t avail = r_end - r_base;
+                                bool anchor_resolved = false;
+                                if (end_idx < insts.size() &&
+                                    has_any_explicit_pc(static_cast<int>(end_idx)))
+                                {
+                                    if (auto anchor = explicit_pc_at(static_cast<int>(end_idx)))
+                                    {
+                                        assemblyLinePtr anchor_la = nullptr;
+                                        try
+                                        {
+                                            anchor_la = pctranslator->getcode(*anchor);
+                                            while (anchor_la && is_skipped_category(anchor_la->cat))
+                                                anchor_la = gfx9_next_code(anchor_la, false);
+                                        }
+                                        catch (...)
+                                        {
+                                            anchor_la = nullptr;
+                                        }
+                                        if (anchor_la && anchor_la->cat == InstCategory::GFX9_BARRIER)
+                                        {
+                                            const Gfx9BarrierChainInfo achain = get_gfx9_barrier_chain(anchor_la);
+                                            if (achain.chain_id == bchain.chain_id && achain.count <= bchain.count)
+                                            {
+                                                const size_t b_need = bchain.count - achain.count;
+                                                const size_t pairs =
+                                                    avail >= 2 ? (gfx9_pair_starts[r_end - 1] - gfx9_pair_starts[r_base])
+                                                               : 0;
+                                                anchor_resolved = true;
+                                                result = (avail - pairs <= b_need && b_need <= avail);
+                                                it->second = result ? 2 : 1;
+                                                have_result = true;
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        const size_t pairs =
+                                            avail >= 2 ? (gfx9_pair_starts[r_end - 1] - gfx9_pair_starts[r_base]) : 0;
+                                        if (avail - pairs <= bchain.count)
+                                        {
+                                            anchor_resolved = true;
+                                            it->second = 2;
+                                            result = true;
+                                            have_result = true;
+                                        }
+                                    }
+                                }
+                                if (!anchor_resolved)
+                                {
+                                    if (avail < bchain.count)
+                                    {
+                                        it->second = 1;
+                                        result = false;
+                                        have_result = true;
+                                    }
+                                    else
+                                    {
+                                        const size_t r_lo = r_base + bchain.count;
+                                        size_t lo = r_lo;
+                                        size_t hi = r_end;
+                                        while (lo < hi)
+                                        {
+                                            const size_t mid = lo + (hi - lo + 1) / 2;
+                                            const size_t c = mid - r_base;
+                                            const size_t p =
+                                                c >= 2 ? (gfx9_pair_starts[mid - 1] - gfx9_pair_starts[r_base]) : 0;
+                                            if (c - p <= bchain.count)
+                                                lo = mid;
+                                            else
+                                                hi = mid - 1;
+                                        }
+                                        const size_t r_hi = lo;
+                                        if (!bchain.end_la)
+                                        {
+                                            const bool at_end =
+                                                end_idx >= insts.size() ||
+                                                insts.at(end_idx).category == WaveInstCategory::WAVE_NOT_FINISHED;
+                                            result = at_end && r_hi == r_end;
+                                            it->second = result ? 2 : 1;
+                                            have_result = true;
+                                        }
+                                        else
+                                        {
+                                            const RunEndKey rc_key{
+                                                bchain.end_la->addr.code_object_id,
+                                                bchain.end_la->addr.address, end_idx};
+                                            auto& rc = gfx9_run_end_cache[rc_key];
+                                            if (rc.min_checked_rank == ~size_t{0})
+                                                rc.min_checked_rank = r_end + 1;
+                                            auto it_true = std::lower_bound(
+                                                rc.true_ranks.begin(), rc.true_ranks.end(), r_hi,
+                                                [](size_t a, size_t b) { return a > b; });
+                                            if (it_true != rc.true_ranks.end() && *it_true >= r_lo)
+                                            {
+                                                it->second = 2;
+                                                result = true;
+                                                have_result = true;
+                                            }
+                                            else if (rc.min_checked_rank <= r_lo)
+                                            {
+                                                it->second = 1;
+                                                result = false;
+                                                have_result = true;
+                                            }
+                                            else
+                                            {
+                                                Gfx9Frame frame{key};
+                                                frame.is_chain = true;
+                                                frame.rc_key = rc_key;
+                                                frame.rc_end_la = bchain.end_la;
+                                                frame.rc_lo_rank = r_lo;
+                                                frame.rc_hi_rank = r_hi;
+                                                frame.rc_cur_rank = rc.min_checked_rank - 1;
+                                                const size_t next_rank = frame.rc_cur_rank;
+                                                frames.push_back(std::move(frame));
+                                                idx = gfx9_rank_to_idx(next_rank, end_idx);
+                                                la = bchain.end_la;
+                                                check_anchor = true;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            else if (inst2cat == WaveInstCategory::MSG)
+                            {
+                                auto next_la = gfx9_next_code(la, false);
+                                Gfx9Frame frame{key};
+                                if (gfx9_barrier_can_pair_raw(idx, la->addr))
+                                {
+                                    frame.has_alt = true;
+                                    frame.alt_idx = idx + 1;
+                                    frame.alt_la = next_la;
+                                    frame.alt_check_anchor = true;
+                                    frames.push_back(std::move(frame));
+                                    idx = idx + 2;
+                                    la = std::move(next_la);
+                                    check_anchor = true;
+                                    continue;
+                                }
                                 frames.push_back(std::move(frame));
-                                idx = idx + 2;
+                                idx = idx + 1;
                                 la = std::move(next_la);
                                 check_anchor = true;
                                 continue;
                             }
-                            frames.push_back(std::move(frame));
-                            idx = idx + 1;
-                            la = std::move(next_la);
-                            check_anchor = true;
-                            continue;
+                            else
+                            {
+                                auto next_la = gfx9_next_code(la, false);
+                                frames.push_back(Gfx9Frame{key});
+                                idx = idx + 1;
+                                la = std::move(next_la);
+                                check_anchor = true;
+                                continue;
+                            }
                         }
-                        if (inst2cat == WaveInstCategory::IMMED)
-                        {
-                            auto next_la = gfx9_next_code(la, false);
-                            frames.push_back(Gfx9Frame{key});
-                            idx = idx + 1;
-                            la = std::move(next_la);
-                            check_anchor = true;
-                            continue;
-                        }
-                        it->second = 1;
-                        result = false;
-                        have_result = true;
                     }
-                    else if (is_trivial_match(inst2cat, line2cat) ||
-                             (line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP) ||
-                             (line2cat == InstCategory::MFMA_SCALE && inst2cat == WaveInstCategory::VALU))
+                    else if ((inst2cat == WaveInstCategory::MSG && can_emit_msg_line(la)) ||
+                             (inst2cat != WaveInstCategory::MSG &&
+                              (is_trivial_match(inst2cat, line2cat) ||
+                               (line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP) ||
+                               (line2cat == InstCategory::MFMA_SCALE && inst2cat == WaveInstCategory::VALU))))
                     {
                         size_t next_idx = idx + 1;
                         if (la->line.find(\"s_endpgm\") == 0)
@@ -588,7 +911,45 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
             while (!frames.empty())
             {
                 Gfx9Frame& top = frames.back();
-                if (result)
+                if (top.is_chain)
+                {
+                    auto& rc = gfx9_run_end_cache[top.rc_key];
+                    if (top.rc_cur_rank < rc.min_checked_rank)
+                        rc.min_checked_rank = top.rc_cur_rank;
+                    if (result)
+                    {
+                        if (rc.true_ranks.empty() || rc.true_ranks.back() > top.rc_cur_rank)
+                            rc.true_ranks.push_back(top.rc_cur_rank);
+                        else if (std::find(rc.true_ranks.begin(), rc.true_ranks.end(), top.rc_cur_rank) ==
+                                 rc.true_ranks.end())
+                        {
+                            rc.true_ranks.push_back(top.rc_cur_rank);
+                            std::sort(rc.true_ranks.begin(), rc.true_ranks.end(),
+                                      [](size_t a, size_t b) { return a > b; });
+                        }
+                    }
+                    if (result && top.rc_cur_rank >= top.rc_lo_rank && top.rc_cur_rank <= top.rc_hi_rank)
+                    {
+                        gfx9_align_memo[top.key] = 2;
+                        frames.pop_back();
+                    }
+                    else if (rc.min_checked_rank > top.rc_lo_rank)
+                    {
+                        top.rc_cur_rank = rc.min_checked_rank - 1;
+                        idx = gfx9_rank_to_idx(top.rc_cur_rank, top.rc_key.end_idx);
+                        la = top.rc_end_la;
+                        check_anchor = true;
+                        have_result = false;
+                        break;
+                    }
+                    else
+                    {
+                        gfx9_align_memo[top.key] = 1;
+                        result = false;
+                        frames.pop_back();
+                    }
+                }
+                else if (result)
                 {
                     gfx9_align_memo[top.key] = 2;
                     frames.pop_back();
@@ -610,6 +971,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
             }
             if (have_result) break;
         }
+        g_my_rocperf_tool_gfx9_align_states = gfx9_align_memo.size();
         return result;
     };
 
@@ -647,7 +1009,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
         {
             after_barrier = nullptr;
         }
-        if (static_cast<size_t>(next_idx + 1) < insts.size() && after_barrier &&
+        if (after_barrier &&
             (after_barrier->cat == InstCategory::IMMED ||
              after_barrier->cat == InstCategory::GFX9_BARRIER))
         {
@@ -893,6 +1255,10 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                                     notify_stitch_required_failure(bValid(line->to_line) ? line->to_line : line->addr);
                                     throw;
                                 }
+                            }
+                            else if (gfxip == 12 && wave.exclude_barrier_wait && bValid(line->to_line))
+                            {
+                                next = gfx9_next_code(line, true);
                             }
                         }
                         else
@@ -1176,10 +1542,12 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                     size_t rc_lo_rank = 0;
                     size_t rc_hi_rank = 0;
                 };
+                auto gfx12_wait_aligns = [&](size_t start_idx, assemblyLinePtr start_la, bool start_check_anchor) -> bool
+                {
                 std::vector<WaitFrame> frames;
-                size_t idx = static_cast<size_t>(inst_index);
-                assemblyLinePtr la = next;
-                bool check_anchor = false;
+                size_t idx = start_idx;
+                assemblyLinePtr la = std::move(start_la);
+                bool check_anchor = start_check_anchor;
                 bool result = false;
 
                 for (;;)
@@ -1549,7 +1917,78 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                     }
                     if (have_result) break;
                 }
-                addEntry = result;
+                return result;
+                };
+                addEntry = gfx12_wait_aligns(static_cast<size_t>(inst_index), next, false);
+                if (addEntry && !in_mismatch_scan)
+                {
+                    const size_t ambig_end_idx = immed_next_stop[static_cast<size_t>(inst_index)];
+                    const ImmedChainInfo ambig_chain = get_immed_chain(line);
+                    const AmbiguousSpanKey span_key{ambig_chain.chain_id, ambig_end_idx};
+                    if (reported_ambiguous_spans.count(span_key) == 0 &&
+                        gfx12_wait_aligns(static_cast<size_t>(inst_index + 1), next, true))
+                    {
+                        reported_ambiguous_spans.insert(span_key);
+                        bool has_stop_pc = false;
+                        pcinfo_t stop_pc{0, 0};
+                        if (ambig_end_idx < wave.instructions.size() &&
+                            has_any_explicit_pc(static_cast<int>(ambig_end_idx)))
+                        {
+                            if (auto anchor = explicit_pc_at(static_cast<int>(ambig_end_idx)))
+                            {
+                                assemblyLinePtr anchor_la = nullptr;
+                                try
+                                {
+                                    anchor_la = pctranslator->getcode(*anchor);
+                                    while (anchor_la && is_skipped_category(anchor_la->cat))
+                                        anchor_la = next_code(anchor_la, false);
+                                }
+                                catch (...)
+                                {
+                                    anchor_la = nullptr;
+                                }
+                                if (anchor_la && is_plain_immed_code(anchor_la))
+                                {
+                                    const ImmedChainInfo anchor_chain = get_immed_chain(anchor_la);
+                                    if (anchor_chain.chain_id == ambig_chain.chain_id &&
+                                        anchor_chain.min_req <= ambig_chain.min_req &&
+                                        anchor_chain.max_opt <= ambig_chain.max_opt &&
+                                        (anchor_chain.min_req < ambig_chain.min_req ||
+                                         anchor_chain.max_opt < ambig_chain.max_opt))
+                                    {
+                                        has_stop_pc = true;
+                                        stop_pc = anchor_la->addr;
+                                    }
+                                }
+                            }
+                        }
+                        const AmbiguousRangeKey range_key{
+                            line->addr.code_object_id, line->addr.address,
+                            stop_pc.code_object_id, stop_pc.address, has_stop_pc};
+                        if (reported_ambiguous_ranges.insert(range_key).second)
+                        {
+                            std::vector<pcinfo_t> ambig_pcs;
+                            std::unordered_set<pcinfo_t> seen_walk;
+                            ambig_pcs.push_back(line->addr);
+                            seen_walk.insert(line->addr);
+                            assemblyLinePtr cur = next;
+                            while (cur)
+                            {
+                                while (cur && is_skipped_category(cur->cat)) cur = next_code(cur, false);
+                                if (!cur || !is_plain_immed_code(cur)) break;
+                                if (has_stop_pc &&
+                                    cur->addr.code_object_id == stop_pc.code_object_id &&
+                                    cur->addr.address == stop_pc.address)
+                                    break;
+                                if (!seen_walk.insert(cur->addr).second) break;
+                                if (is_opt_wait(cur)) ambig_pcs.push_back(cur->addr);
+                                cur = next_code(cur, false);
+                            }
+                            if (ambig_pcs.size() > 1)
+                                notify_stitch_ambiguous_wait(ambig_pcs.data(), ambig_pcs.size());
+                        }
+                    }
+                }
             }
 
             if (addEntry)
@@ -1583,6 +2022,10 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
                     notify_stitch_required_failure(bValid(line->to_line) ? line->to_line : line->addr);
                     throw;
                 }
+            }
+            else if (gfxip == 12 && wave.exclude_barrier_wait && bValid(line->to_line))
+            {
+                next = gfx9_next_code(line, true);
             }
             else
             {

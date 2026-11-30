@@ -147,6 +147,9 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
     llvm::DenseMap<HeaderKey,
                    llvm::DenseMap<PcKey, llvm::SmallVector<PcKey, 2>>>
         taken_adj;
+    llvm::DenseMap<HeaderKey,
+                   llvm::DenseMap<PcKey, llvm::SmallVector<PcKey, 2>>>
+        taken_rev_adj;
     llvm::DenseMap<PcKey, llvm::SmallVector<HeaderKey, 2>>
         taken_headers_by_target;
 
@@ -180,6 +183,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
                 union_taken_edges[header].insert({*last_pc, pc_k}).second &&
                 pc_k != header) {
               taken_adj[header][*last_pc].push_back(pc_k);
+              taken_rev_adj[header][pc_k].push_back(*last_pc);
               auto& hdrs = taken_headers_by_target[pc_k];
               if (std::find(hdrs.begin(), hdrs.end(), header) == hdrs.end())
                 hdrs.push_back(header);
@@ -387,6 +391,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
     };
     llvm::DenseMap<HeaderKey, llvm::DenseMap<PcKey, OriginReachState>>
         reachable_from_cache;
+    llvm::DenseMap<HeaderKey, llvm::DenseMap<PcKey, OriginReachState>>
+        backward_reach_cache;
     auto taken_reachable = [&](const HeaderKey& header, const PcKey& from_pc,
                                const PcKey& to_pc) -> bool {
       const auto u_it = union_taken_edges.find(header);
@@ -396,6 +402,15 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       if (adj_h == taken_adj.end()) return false;
       const auto start_it = adj_h->second.find(from_pc);
       if (start_it == adj_h->second.end()) return false;
+      const auto rev_h = taken_rev_adj.find(header);
+      if (rev_h == taken_rev_adj.end()) return false;
+      const auto rev_start_it = rev_h->second.find(to_pc);
+      if (rev_start_it == rev_h->second.end()) return false;
+      auto& by_target = backward_reach_cache[header];
+      if (auto bt_it = by_target.find(to_pc); bt_it != by_target.end()) {
+        if (bt_it->second.visited.count(from_pc) != 0) return true;
+        if (bt_it->second.head >= bt_it->second.queue.size()) return false;
+      }
       auto& by_origin = reachable_from_cache[header];
       auto [r_it, inserted] = by_origin.try_emplace(from_pc);
       auto& st = r_it->second;
@@ -406,16 +421,38 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         }
       }
       if (st.visited.count(to_pc) != 0) return true;
-      while (st.head < st.queue.size()) {
-        const PcKey cur = st.queue[st.head++];
-        auto cur_it = adj_h->second.find(cur);
-        if (cur_it == adj_h->second.end()) continue;
-        bool found = false;
-        for (const PcKey& nxt : cur_it->second) {
+      if (st.head >= st.queue.size()) return false;
+      auto [b_it, b_inserted] = by_target.try_emplace(to_pc);
+      auto& bst = b_it->second;
+      if (b_inserted) {
+        for (const PcKey& prev : rev_start_it->second) {
           ++g_last_reachability_visits;
-          if (st.visited.insert(nxt).second) {
-            st.queue.push_back(nxt);
-            if (nxt == to_pc) found = true;
+          if (bst.visited.insert(prev).second) bst.queue.push_back(prev);
+        }
+      }
+      if (bst.visited.count(from_pc) != 0) return true;
+      while (st.head < st.queue.size() && bst.head < bst.queue.size()) {
+        bool found = false;
+        {
+          const PcKey cur = st.queue[st.head++];
+          if (auto cur_it = adj_h->second.find(cur);
+              cur_it != adj_h->second.end()) {
+            for (const PcKey& nxt : cur_it->second) {
+              ++g_last_reachability_visits;
+              if (st.visited.insert(nxt).second) st.queue.push_back(nxt);
+              if (nxt == to_pc || bst.visited.count(nxt) != 0) found = true;
+            }
+          }
+        }
+        if (!found) {
+          const PcKey cur = bst.queue[bst.head++];
+          if (auto cur_it = rev_h->second.find(cur);
+              cur_it != rev_h->second.end()) {
+            for (const PcKey& prev : cur_it->second) {
+              ++g_last_reachability_visits;
+              if (bst.visited.insert(prev).second) bst.queue.push_back(prev);
+              if (prev == from_pc || st.visited.count(prev) != 0) found = true;
+            }
           }
         }
         if (found) return true;
@@ -426,6 +463,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
     llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 4>> seen_exit;
     llvm::DenseMap<HeaderKey, HeaderPassState> pass_states;
     llvm::DenseMap<HeaderKey, PendingExit> pending_exits;
+    llvm::DenseSet<HeaderKey> header_seen_or_started;
     llvm::DenseMap<HeaderKey, llvm::SmallVector<ExitPassOrder, 2>>
         reentry_exit_passes;
     llvm::DenseMap<HeaderKey, llvm::SmallVector<ExitPassOrder, 2>>
@@ -484,6 +522,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       const PcKey inst_key{inst.pc.code_object_id, inst.pc.address};
       const bool is_shared_hdr = shared_header_set.count(inst_key) != 0;
       if (is_shared_hdr) {
+        header_seen_or_started.insert(inst_key);
         if (auto p_it = pending_exits.find(inst_key);
             p_it != pending_exits.end()) {
           flush_pending_exit(inst_key, p_it->second, reentry_exit_passes);
@@ -667,8 +706,19 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         for (const auto& edge : src_it->second) {
           const HeaderKey header{edge.code_object_id, edge.target_addr};
           if (pass_states.count(header) == 0) {
-            if (taken && *taken == edge) pending_exits.erase(header);
-            continue;
+            if (header_seen_or_started.count(header) != 0) {
+              if (taken && *taken == edge) pending_exits.erase(header);
+              continue;
+            }
+            // Wave started mid-loop before ever seeing `header`; open an
+            // initial active pass so closing-branch fallthrough evidence is
+            // preserved while post-retirement epilogue revisits remain ignored.
+            header_seen_or_started.insert(header);
+            auto& ps = pass_states[header];
+            ps.last_pc = inst_key;
+            ps.last_taken_pc = inst_key;
+            ps.step = 1;
+            ps.pcs[inst_key] = 1;
           }
           auto& exited = seen_exit[header];
           for (const auto& prev_edge : exited) {

@@ -2617,6 +2617,97 @@ TEST(DetectLoopsTest, DistinctOriginReachabilityQueriesStayLinear) {
   }
 }
 
+// A trace starting mid-loop before the first execution of a shared header
+// (104 N -> 108 J -> 100 S -> 104 J -> 100 S) must still capture closing-
+// branch exit order and match the full-prefix counts (3 inner / 2 outer).
+TEST(DetectLoopsTest, MidLoopPartialStartPreservesSharedHeaderNesting) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kInnerLatch = 0x104;
+  constexpr uint64_t kOuterLatch = 0x108;
+  constexpr BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterLatch, kHeader};
+
+  for (bool has_header_prefix : {false, true}) {
+    SCOPED_TRACE(has_header_prefix ? "full-prefix" : "partial-mid-loop");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+      inst.duration = kDuration;
+    };
+    if (has_header_prefix) add(kHeader, kSalu);
+    add(kInnerLatch, kNext);
+    add(kOuterLatch, kJump);
+    add(kHeader, kSalu);
+    add(kInnerLatch, kJump);
+    add(kHeader, kSalu);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/false);
+    const DetectedLoop* inner = nullptr;
+    const DetectedLoop* outer = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner = &loop;
+      if (loop.back_edge == kOuter) outer = &loop;
+    }
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(outer, nullptr);
+    EXPECT_EQ(inner->stats.iteration_count, 3u);
+    EXPECT_EQ(inner->stats.total_inst_count, has_header_prefix ? 5u : 4u);
+    EXPECT_EQ(outer->stats.iteration_count, 2u);
+    EXPECT_EQ(outer->stats.total_inst_count, has_header_prefix ? 6u : 5u);
+  }
+}
+
+// Many distinct exit-pass branch origins querying the same unreachable helper
+// must stay linear via lockstep bidirectional resumable BFS rather than
+// repeating O(N) forward graph traversals per origin (~525k visits at N=1024).
+TEST(DetectLoopsTest, DistinctOriginUnreachableHelperStaysLinear) {
+  for (uint64_t n : {256u, 512u, 1024u}) {
+    SCOPED_TRACE(n);
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    insts.reserve(5u * n + 15u);
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat,
+                   uint64_t co = kCodeObject) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, co};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    for (unsigned p = 0; p < 3; ++p) {
+      rec(0, kSalu);
+      rec(4, kJump);
+      rec(0, kJump, kCodeObject + 1u);
+      for (uint64_t i = 0; i < n; ++i) {
+        rec(8u + i * 8u, p == 2 ? kNext : kJump);
+        if (p == 2) {
+          rec(12u + i * 8u, kJump);
+          rec(0, kJump, kCodeObject + 1u);
+        }
+      }
+      rec(8u + 8u * n, p == 0 ? kJump : kNext);
+      if (p > 0) rec(12u + 8u * n, p == 1 ? kJump : kNext);
+    }
+    rec(16u + 8u * n, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    EXPECT_EQ(info.loops.size(), 2u);
+    EXPECT_LE(detail::last_detect_loops_reachability_visits(), 8u * n + 64u);
+  }
+}
+
 // Placing an outer exit guard past both closing branches (0x138 > 0x12c) and
 // reaching it on the final pass from a different conditional branch (0x124 ->
 // 0x138, or via cold trampoline 0x124 -> 0x130 -> 0x138) must retain the exit

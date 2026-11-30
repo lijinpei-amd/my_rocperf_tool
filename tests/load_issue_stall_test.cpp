@@ -2685,12 +2685,16 @@ TEST_F(
 
       // Unanchored IMMED after s_barrier with a timing gap (16 != 4 + 4) must
       // not pair with s_barrier and must instead attribute to s_endpgm at
-      // 0x200c, while an adjacent unanchored IMMED (time 8) coalesces into one
-      // 8-cycle s_barrier.
+      // 0x200c, while an adjacent unanchored IMMED (time 8) on an incomplete
+      // wave ending after s_barrier coalesces into one 8-cycle s_barrier. On a
+      // complete wave ending at s_endpgm, 2 tokens (MSG + IMMED) preserve
+      // s_endpgm (4 + 16), while 3 tokens (MSG + IMMED + IMMED) pair s_barrier
+      // and keep s_endpgm (12 + 8).
       for (int second_time : {8, 16}) {
         SCOPED_TRACE(second_time);
         auto timing = run_native(
             "gfx942_two_texts", 9, [prelude, second_time](WaveDataInternal& w) {
+              w.bIsComplete = (second_time != 8);
               w.pc_infos = {{0, {prelude ? 0x2000u : 0x2008u, 1}}};
               if (prelude)
                 w.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
@@ -2719,6 +2723,42 @@ TEST_F(
                     std::string::npos)
               << timing.out;
         }
+      }
+      for (bool paired_tail : {false, true}) {
+        SCOPED_TRACE(paired_tail ? "complete-tail-paired"
+                                 : "complete-tail-single");
+        auto tail = run_native(
+            "gfx942_two_texts", 9, [prelude, paired_tail](WaveDataInternal& w) {
+              w.bIsComplete = true;
+              w.pc_infos = {{0, {prelude ? 0x2000u : 0x2008u, 1}}};
+              if (prelude)
+                w.instructions.emplace_back(0, WaveInstCategory::VALU, 4, 0);
+              w.instructions.emplace_back(4, WaveInstCategory::MSG, 4, 0);
+              if (paired_tail) {
+                w.instructions.emplace_back(8, WaveInstCategory::IMMED, 8, 8);
+                w.instructions.emplace_back(16, WaveInstCategory::IMMED, 8, 8);
+              } else {
+                w.instructions.emplace_back(8, WaveInstCategory::IMMED, 16, 16);
+              }
+            });
+        EXPECT_EQ(tail.exit_code, 0) << tail.err;
+        EXPECT_NE(
+            tail.out.find(
+                paired_tail
+                    ? "\"addr\":\"0x2008\",\"inst\":\"s_barrier\",\"n\":1,"
+                      "\"exec_waves\":1,\"dur\":12,\"stall\":8"
+                    : "\"addr\":\"0x2008\",\"inst\":\"s_barrier\",\"n\":1,"
+                      "\"exec_waves\":1,\"dur\":4,\"stall\":0"),
+            std::string::npos)
+            << tail.out;
+        EXPECT_NE(tail.out.find(
+                      paired_tail
+                          ? "\"addr\":\"0x200c\",\"inst\":\"s_endpgm\",\"n\":1,"
+                            "\"exec_waves\":1,\"dur\":8,\"stall\":8"
+                          : "\"addr\":\"0x200c\",\"inst\":\"s_endpgm\",\"n\":1,"
+                            "\"exec_waves\":1,\"dur\":16,\"stall\":16"),
+                  std::string::npos)
+            << tail.out;
       }
 
       // OOB explicit PC on following IMMED after s_barrier must fail with exit
@@ -3659,6 +3699,316 @@ TEST_F(
         EXPECT_EQ(w.instructions[0].pc.address, 0x0u);
         EXPECT_EQ(w.instructions[1].pc.address, paired ? 0x0u : 0x4u);
         EXPECT_EQ(w.instructions.back().pc.address, 0x28u);
+      }
+    }
+
+    // (r) Direct taken branch (s_branch 1 -> 0x8) targeting two omitted gfx12
+    //     s_barrier_wait instructions (0x8, 0xc) followed by CWSR context
+    //     save/restore at 0x10 (v_nop) must reconstruct both waits before TRAP
+    //     (17-cycle pre-trap gap vs 37 uninterrupted) and emit the diagnostic.
+    for (bool cwsr : {false, true}) {
+      SCOPED_TRACE(cwsr ? "branch-cwsr-restore" : "branch-uninterrupted");
+      auto res = run_native(
+          "gfx1200_branch_barwait_dual", 12, [&](WaveDataInternal& w) {
+            w.exclude_barrier_wait = true;
+            w.bIsComplete = true;
+            w.begin_time = 0;
+            w.pc_infos = {{0, {0x00u, 1}}};
+            w.instructions.emplace_back(2, WaveInstCategory::JUMP, 1, 0);
+            if (cwsr) {
+              w.instructions.emplace_back(20, WaveInstCategory::TRAP, 17, 0);
+              w.pc_infos.push_back({2, {0x10u, 1}});
+            }
+            w.instructions.emplace_back(40, WaveInstCategory::VALU, 1, 0);
+            w.instructions.emplace_back(41, WaveInstCategory::MSG, 7, 0);
+          });
+      EXPECT_EQ(res.exit_code, 0) << res.err;
+      EXPECT_EQ(res.err.find("Stitch Incomplete"), std::string::npos)
+          << res.err;
+      EXPECT_NE(res.err.find("[summary] 1 trace(s), 1 waves, 5 instructions"),
+                std::string::npos)
+          << res.err;
+      EXPECT_NE(res.err.find("estimated"), std::string::npos) << res.err;
+      EXPECT_NE(res.err.find("0x8"), std::string::npos) << res.err;
+      EXPECT_NE(res.err.find("0xc"), std::string::npos) << res.err;
+      EXPECT_NE(res.err.find(cwsr ? "17" : "37"), std::string::npos) << res.err;
+      EXPECT_NE(
+          res.out.find(cwsr ? "\"addr\":\"0x8\",\"inst\":\"s_barrier_wait "
+                              "0\",\"n\":1,\"exec_waves\":1,\"dur\":9,"
+                              "\"stall\":0"
+                            : "\"addr\":\"0x8\",\"inst\":\"s_barrier_wait "
+                              "0\",\"n\":1,\"exec_waves\":1,\"dur\":19,"
+                              "\"stall\":0"),
+          std::string::npos)
+          << res.out;
+      EXPECT_NE(
+          res.out.find(cwsr ? "\"addr\":\"0xc\",\"inst\":\"s_barrier_wait "
+                              "1\",\"n\":1,\"exec_waves\":1,\"dur\":8,"
+                              "\"stall\":0"
+                            : "\"addr\":\"0xc\",\"inst\":\"s_barrier_wait "
+                              "1\",\"n\":1,\"exec_waves\":1,\"dur\":18,"
+                              "\"stall\":0"),
+          std::string::npos)
+          << res.out;
+    }
+
+    // (s) Two successive gfx9 s_barrier + s_waitcnt sequences with mixed
+    //     single-message and paired barriers must not let s_waitcnt consume
+    //     the second barrier's MESSAGE token.
+    for (bool first_paired : {false, true}) {
+      SCOPED_TRACE(first_paired ? "mix-first-paired" : "mix-first-single");
+      auto res = run_native("gfx942_barrier_mix", 9, [&](WaveDataInternal& w) {
+        w.bIsComplete = true;
+        w.begin_time = 0;
+        w.pc_infos = {{0, {0x00u, 1}}};
+        w.instructions.emplace_back(4, WaveInstCategory::MSG, 4, 0);
+        if (first_paired) {
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 8, 8);
+          w.instructions.emplace_back(16, WaveInstCategory::IMMED, 8, 8);
+        } else {
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 16, 16);
+        }
+        w.instructions.emplace_back(28, WaveInstCategory::MSG, 4, 0);
+        if (!first_paired) {
+          w.instructions.emplace_back(32, WaveInstCategory::IMMED, 8, 8);
+          w.instructions.emplace_back(40, WaveInstCategory::IMMED, 8, 8);
+        } else {
+          w.instructions.emplace_back(32, WaveInstCategory::IMMED, 16, 16);
+        }
+        w.instructions.emplace_back(48, WaveInstCategory::IMMED, 8, 8);
+      });
+      EXPECT_EQ(res.exit_code, 0) << res.err;
+      EXPECT_NE(
+          res.out.find(first_paired
+                           ? "\"addr\":\"0x0\",\"inst\":\"s_barrier\",\"n\":1,"
+                             "\"exec_waves\":1,\"dur\":12,\"stall\":8"
+                           : "\"addr\":\"0x0\",\"inst\":\"s_barrier\",\"n\":1,"
+                             "\"exec_waves\":1,\"dur\":4,\"stall\":0"),
+          std::string::npos)
+          << res.out;
+      EXPECT_NE(
+          res.out.find(first_paired
+                           ? "\"addr\":\"0x4\",\"inst\":\"s_waitcnt "
+                             "vmcnt(0)\",\"n\":1,\"exec_waves\":1,\"dur\":8,"
+                             "\"stall\":8"
+                           : "\"addr\":\"0x4\",\"inst\":\"s_waitcnt "
+                             "vmcnt(0)\",\"n\":1,\"exec_waves\":1,\"dur\":16,"
+                             "\"stall\":16"),
+          std::string::npos)
+          << res.out;
+      EXPECT_NE(
+          res.out.find(first_paired
+                           ? "\"addr\":\"0x8\",\"inst\":\"s_barrier\",\"n\":1,"
+                             "\"exec_waves\":1,\"dur\":4,\"stall\":0"
+                           : "\"addr\":\"0x8\",\"inst\":\"s_barrier\",\"n\":1,"
+                             "\"exec_waves\":1,\"dur\":12,\"stall\":8"),
+          std::string::npos)
+          << res.out;
+      EXPECT_NE(
+          res.out.find(first_paired
+                           ? "\"addr\":\"0xc\",\"inst\":\"s_waitcnt "
+                             "vmcnt(0)\",\"n\":1,\"exec_waves\":1,\"dur\":16,"
+                             "\"stall\":16"
+                           : "\"addr\":\"0xc\",\"inst\":\"s_waitcnt "
+                             "vmcnt(0)\",\"n\":1,\"exec_waves\":1,\"dur\":8,"
+                             "\"stall\":8"),
+          std::string::npos)
+          << res.out;
+      EXPECT_NE(res.out.find("\"addr\":\"0x10\",\"inst\":\"s_endpgm\",\"n\":1,"
+                             "\"exec_waves\":1,\"dur\":8,\"stall\":8"),
+                std::string::npos)
+          << res.out;
+    }
+
+    // (t) Two consecutive gfx12 s_barrier_wait PCs (0x4, 0x8) with one
+    //     unanchored (or first-wait-anchored) IMMED token are ambiguous and
+    //     must emit an ambiguity warning naming both PCs, while anchors at
+    //     0x8 (idx 1 or idx 2) resolve the stall deterministically without a
+    //     warning.
+    for (int anchor : {0, 4, 8, -8}) {
+      SCOPED_TRACE(anchor);
+      auto res =
+          run_native("gfx1200_barwait_dual", 12, [&](WaveDataInternal& w) {
+            w.exclude_barrier_wait = true;
+            w.bIsComplete = true;
+            w.begin_time = 0;
+            w.pc_infos = {{0, {0x00u, 1}}};
+            if (anchor != 0) {
+              w.pc_infos.push_back(
+                  {anchor < 0 ? 2u : 1u,
+                   {static_cast<uint64_t>(std::abs(anchor)), 1}});
+            }
+            w.instructions.emplace_back(2, WaveInstCategory::IMMED, 1, 0);
+            w.instructions.emplace_back(3, WaveInstCategory::IMMED, 18, 17);
+            w.instructions.emplace_back(40, WaveInstCategory::VALU, 1, 0);
+            w.instructions.emplace_back(41, WaveInstCategory::MSG, 7, 0);
+          });
+      EXPECT_EQ(res.exit_code, 0) << res.err;
+      EXPECT_NE(res.err.find("[summary] 1 trace(s), 1 waves, 5 instructions"),
+                std::string::npos)
+          << res.err;
+      if (anchor == 0 || anchor == 4) {
+        EXPECT_NE(res.err.find("ambiguous"), std::string::npos) << res.err;
+        EXPECT_NE(res.err.find("0x4"), std::string::npos) << res.err;
+        EXPECT_NE(res.err.find("0x8"), std::string::npos) << res.err;
+      } else {
+        EXPECT_EQ(res.err.find("ambiguous"), std::string::npos) << res.err;
+        EXPECT_NE(
+            res.out.find(anchor == -8
+                             ? "\"addr\":\"0x4\",\"inst\":\"s_barrier_wait "
+                               "0\",\"n\":1,\"exec_waves\":1,\"dur\":18,"
+                               "\"stall\":17"
+                             : "\"addr\":\"0x8\",\"inst\":\"s_barrier_wait "
+                               "1\",\"n\":1,\"exec_waves\":1,\"dur\":18,"
+                               "\"stall\":17"),
+            std::string::npos)
+            << res.out;
+      }
+    }
+
+    // (u) Alternating single-token MSG/IMMED gfx9 s_barrier runs must collapse
+    //     in O(N) alignment cache states instead of exploring O(N^2) states.
+    {
+      struct Gfx9BarrierScaleSvc : ICodeServicer {
+        std::vector<std::string> code;
+        assemblyLine GetInstruction(pcinfo_t pc, int gfx) override {
+          assemblyLine r;
+          r.addr = pc;
+          r.line = code.at(pc.address / 4);
+          r.cat = Trie::inst_type(r.line, gfx);
+          r.next = {pc.address + 4, pc.code_object_id};
+          return r;
+        }
+      };
+      constexpr int kPairs = 512;
+      auto svc = std::make_shared<Gfx9BarrierScaleSvc>();
+      for (int k = 0; k < 2 * kPairs; ++k) svc->code.push_back("s_barrier");
+      svc->code.push_back("s_endpgm");
+      auto noop_cb = [](rocprofiler_thread_trace_decoder_record_type_t, void*,
+                        uint64_t, void*) {
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      };
+      Stitcher stitcher(svc, noop_cb, nullptr);
+      stitcher.setgfxip(9);
+      WaveDataInternal w(0, 0, 0, 0, {0, 1}, false);
+      w.bIsComplete = true;
+      for (int k = 0; k < kPairs; ++k) {
+        w.instructions.emplace_back(8 * k, WaveInstCategory::MSG, 4, 0);
+        w.instructions.emplace_back(8 * k + 4, WaveInstCategory::IMMED, 4, 0);
+      }
+      w.instructions.emplace_back(8 * kPairs, WaveInstCategory::IMMED, 4, 0);
+      w.end_time = 8 * kPairs + 4;
+      stitcher.stitch(w);
+      ASSERT_EQ(w.instructions.size(), static_cast<size_t>(2 * kPairs + 1));
+      EXPECT_EQ(w.instructions.back().pc.address,
+                static_cast<uint64_t>(8 * kPairs));
+      EXPECT_LE(my_rocperf_tool_last_stitch_gfx9_align_states(),
+                static_cast<uint64_t>(8 * kPairs + 64));
+    }
+
+    // (v) Ambiguous gfx12 wait-diagnostic reporting must group each unanchored
+    //     run once in O(N) PCs and stop at mid-chain explicit PC anchors
+    //     without emitting overlapping suffix groups.
+    {
+      struct Gfx12AmbigSvc : ICodeServicer {
+        std::vector<std::string> code;
+        assemblyLine GetInstruction(pcinfo_t pc, int gfx) override {
+          assemblyLine r;
+          r.addr = pc;
+          r.line = code.at(pc.address / 4);
+          r.cat = Trie::inst_type(r.line, gfx);
+          r.next = {pc.address + 4, pc.code_object_id};
+          return r;
+        }
+      };
+      auto noop_cb = [](rocprofiler_thread_trace_decoder_record_type_t, void*,
+                        uint64_t, void*) {
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      };
+      struct RecordedGroups {
+        std::vector<std::vector<uint64_t>> groups;
+        size_t total_pcs = 0;
+      };
+      auto on_ambig = [](const rocprofiler_thread_trace_decoder_pc_t* pcs,
+                         size_t count, void* userdata) {
+        auto& rec = *static_cast<RecordedGroups*>(userdata);
+        rec.total_pcs += count;
+        std::vector<uint64_t> addrs;
+        addrs.reserve(count);
+        for (size_t i = 0; i < count; ++i) addrs.push_back(pcs[i].address);
+        rec.groups.push_back(std::move(addrs));
+      };
+
+      // Long unanchored run: 512 waits sharing 256 IMMED tokens -> 1 group,
+      // 512 PCs (not 256 overlapping suffix groups / ~98k PCs).
+      {
+        constexpr int kWaits = 512;
+        auto svc = std::make_shared<Gfx12AmbigSvc>();
+        svc->code.push_back("s_nop 0");
+        for (int k = 0; k < kWaits; ++k)
+          svc->code.push_back("s_barrier_wait 0");
+        svc->code.push_back("v_nop");
+        svc->code.push_back("s_endpgm");
+        Stitcher stitcher(svc, noop_cb, nullptr);
+        stitcher.setgfxip(12);
+        WaveDataInternal w(0, 0, 0, 0, {0, 1}, true);
+        w.bIsComplete = true;
+        w.instructions.emplace_back(0, WaveInstCategory::IMMED, 1, 0);
+        for (int k = 0; k < kWaits / 2; ++k) {
+          w.instructions.emplace_back(4 * k + 4, WaveInstCategory::IMMED, 4, 3);
+        }
+        w.instructions.emplace_back(2 * kWaits + 4, WaveInstCategory::VALU, 1,
+                                    0);
+        w.instructions.emplace_back(2 * kWaits + 8, WaveInstCategory::MSG, 4,
+                                    0);
+        w.end_time = 2 * kWaits + 12;
+        RecordedGroups rec;
+        auto prev = my_rocperf_tool_set_stitch_estimated_wait_observer(
+            {nullptr, on_ambig, &rec});
+        stitcher.stitch(w);
+        my_rocperf_tool_set_stitch_estimated_wait_observer(prev);
+        ASSERT_EQ(w.instructions.size(), svc->code.size());
+        for (size_t k = 0; k < w.instructions.size(); ++k) {
+          EXPECT_EQ(w.instructions[k].pc.address, 4u * k);
+        }
+        EXPECT_EQ(rec.groups.size(), 1u);
+        EXPECT_EQ(rec.total_pcs, static_cast<size_t>(kWaits));
+      }
+
+      // Mid-chain anchor at 0xc splits [0x4, 0x8] from [0xc, 0x10].
+      for (bool resolve_second_half : {false, true}) {
+        SCOPED_TRACE(resolve_second_half ? "anchor-resolves-second-half"
+                                         : "anchor-splits-two-groups");
+        auto svc = std::make_shared<Gfx12AmbigSvc>();
+        svc->code = {"s_nop 0",          "s_barrier_wait 0", "s_barrier_wait 1",
+                     "s_barrier_wait 2", "s_barrier_wait 3", "v_nop",
+                     "s_endpgm"};
+        Stitcher stitcher(svc, noop_cb, nullptr);
+        stitcher.setgfxip(12);
+        WaveDataInternal w(0, 0, 0, 0, {0, 1}, true);
+        w.bIsComplete = true;
+        w.instructions.emplace_back(0, WaveInstCategory::IMMED, 1, 0);
+        w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 3);
+        w.instructions.emplace_back(12, WaveInstCategory::IMMED, 4, 3);
+        w.instructions.emplace_back(20, WaveInstCategory::VALU, 1, 0);
+        w.instructions.emplace_back(24, WaveInstCategory::MSG, 4, 0);
+        w.end_time = 28;
+        w.pc_infos.push_back({2u, {0xcu, 1}});
+        if (resolve_second_half) w.pc_infos.push_back({3u, {0x10u, 1}});
+        RecordedGroups rec;
+        auto prev = my_rocperf_tool_set_stitch_estimated_wait_observer(
+            {nullptr, on_ambig, &rec});
+        stitcher.stitch(w);
+        my_rocperf_tool_set_stitch_estimated_wait_observer(prev);
+        ASSERT_EQ(w.instructions.size(), svc->code.size());
+        if (resolve_second_half) {
+          ASSERT_EQ(rec.groups.size(), 1u);
+          EXPECT_EQ(rec.groups[0], (std::vector<uint64_t>{0x4u, 0x8u}));
+        } else {
+          ASSERT_EQ(rec.groups.size(), 2u);
+          EXPECT_EQ(rec.groups[0], (std::vector<uint64_t>{0x4u, 0x8u}));
+          EXPECT_EQ(rec.groups[1], (std::vector<uint64_t>{0xcu, 0x10u}));
+        }
       }
     }
   }
