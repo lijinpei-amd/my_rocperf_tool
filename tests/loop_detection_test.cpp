@@ -1846,6 +1846,141 @@ TEST(DetectLoopsTest, ThreeSharedHeaderLoopsPreserveTransitiveNesting) {
   }
 }
 
+// A final-pass cold detour (0x118 -> 0x134 -> 0x120) skipping an instruction
+// (0x11c) that executed on all earlier passes must still wake the dormant
+// shared header via taken-pass reachability (0x118 -> 0x11c -> 0x120) and keep
+// 4 inner / 2 outer passes.
+TEST(DetectLoopsTest,
+     FinalPassDetourSkippingOptionalInstructionPreservesSharedHeaderNesting) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kInnerLatch = 0x124;
+  constexpr uint64_t kOuterLatch = 0x12c;
+  constexpr BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterLatch, kHeader};
+
+  for (bool detour : {false, true}) {
+    SCOPED_TRACE(detour ? "detour" : "direct");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+      inst.duration = kDuration;
+    };
+    add(0x0, kSalu);
+    add(0x4, kSalu);
+    add(0x8, kJump);
+    auto prefix = [&](bool take_cold) {
+      for (uint64_t pc = 0x100; pc <= 0x114; pc += 4) add(pc, kSalu);
+      if (take_cold) {
+        add(0x118, kJump);
+        add(0x134, kJump);
+      } else {
+        add(0x118, kNext);
+        add(0x11c, kSalu);
+      }
+    };
+    prefix(false);
+    add(0x120, kNext);
+    add(kInnerLatch, kJump);
+    prefix(false);
+    add(0x120, kJump);
+    add(0x128, kNext);
+    add(kOuterLatch, kJump);
+    prefix(false);
+    add(0x120, kNext);
+    add(kInnerLatch, kJump);
+    prefix(detour);
+    add(0x120, kJump);
+    add(0x128, kJump);
+    add(0x130, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave);
+    const DetectedLoop* inner = nullptr;
+    const DetectedLoop* outer = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner = &loop;
+      if (loop.back_edge == kOuter) outer = &loop;
+    }
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(outer, nullptr);
+    EXPECT_EQ(inner->stats.iteration_count, 4u);
+    EXPECT_EQ(outer->stats.iteration_count, 2u);
+  }
+}
+
+// Placing the loop's s_endpgm exit block (0x12c) before the outer closing
+// branch (0x130) inside [0x100, 0x130] must still confirm the final exit pass
+// and preserve 4 inner / 2 outer passes.
+TEST(DetectLoopsTest,
+     EndpgmBeforeOuterClosingBranchPreservesSharedHeaderNesting) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kInnerLatch = 0x124;
+
+  for (bool before_latch : {false, true}) {
+    SCOPED_TRACE(before_latch ? "before" : "after");
+    const uint64_t outer_latch = before_latch ? 0x130u : 0x12cu;
+    const uint64_t endpgm_pc = before_latch ? 0x12cu : 0x130u;
+    const BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
+    const BackEdge kOuter{kCodeObject, outer_latch, kHeader};
+
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+      inst.duration = kDuration;
+    };
+    add(0x0, kSalu);
+    add(0x4, kSalu);
+    add(0x8, kJump);
+    auto prefix = [&]() {
+      for (uint64_t pc = 0x100; pc <= 0x114; pc += 4) add(pc, kSalu);
+      add(0x118, kNext);
+      add(0x11c, kSalu);
+    };
+    prefix();
+    add(0x120, kNext);
+    add(kInnerLatch, kJump);
+    prefix();
+    add(0x120, kJump);
+    add(0x128, before_latch ? kJump : kNext);
+    add(outer_latch, kJump);
+    prefix();
+    add(0x120, kNext);
+    add(kInnerLatch, kJump);
+    prefix();
+    add(0x120, kJump);
+    add(0x128, before_latch ? kNext : kJump);
+    add(endpgm_pc, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave);
+    ASSERT_EQ(info.loops.size(), 2u);
+    const DetectedLoop* inner = nullptr;
+    const DetectedLoop* outer = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner = &loop;
+      if (loop.back_edge == kOuter) outer = &loop;
+    }
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(outer, nullptr);
+    EXPECT_EQ(inner->stats.iteration_count, 4u);
+    EXPECT_EQ(outer->stats.iteration_count, 2u);
+  }
+}
+
 // Invoking many shared-header nests twice with a long straight-line section
 // between the calls must keep dormant headers bounded instead of retaining
 // intervening instructions per header.

@@ -201,6 +201,16 @@ inline bool is_skipped_category(InstCategory cat)
         return false;
     };
 
+    auto successor_needs_target = [&](int idx) -> bool
+    {
+        while (idx < static_cast<int>(insts.size()) &&
+               insts.at(idx).category == WaveInstCategory::TRAP)
+            idx++;
+        if (idx >= static_cast<int>(insts.size())) return false;
+        if (insts.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED) return false;
+        return !has_any_explicit_pc(idx);
+    };
+
     auto pair_gfx9_barrier_second_token = [&](const Instruction& first, int next_idx, pcinfo_t barrier_pc) -> bool
     {
         if (first.category != WaveInstCategory::MSG) return false;
@@ -402,14 +412,17 @@ inline bool is_skipped_category(InstCategory cat)
 
                         if (line->cat == InstCategory::BRANCH && inst.category == WaveInstCategory::JUMP)
                         {
-                            try
+                            if (successor_needs_target(inst_index))
                             {
-                                next = pctranslator->jump(*line);
-                            }
-                            catch (...)
-                            {
-                                notify_stitch_required_failure(bValid(line->to_line) ? line->to_line : line->addr);
-                                throw;
+                                try
+                                {
+                                    next = pctranslator->jump(*line);
+                                }
+                                catch (...)
+                                {
+                                    notify_stitch_required_failure(bValid(line->to_line) ? line->to_line : line->addr);
+                                    throw;
+                                }
                             }
                         }
                         else
@@ -468,6 +481,128 @@ inline bool is_skipped_category(InstCategory cat)
   set(_new_3a "        if (is_skipped_category(line->cat)) continue;")
   _apply_unique_replace(_src "${_old_3a}" "${_new_3a}" "stitchWave-seq-skip")
 
+  # Hunk 3c: Fix gfx12 barrier-wait exclusion lookahead (avoid double idx++ and
+  # check is_elaborate_match before advancing lookahead past .text end) and allow
+  # BARRIER_WAIT_EXCLUDED to match a recorded IMMED token on subsequent waves.
+  set(_old_3c "        if (wave.exclude_barrier_wait &&
+            (line->cat == InstCategory::BARRIER_WAIT_EXCLUDED ||
+             (!line->parsed && line->cat == InstCategory::IMMED && line->line.find(\"s_barrier_wait\") == 0)))
+        {
+            // If barrier wait was excluded, it can send an IMMED or send nothing. Look ahead to find which.
+            bool addEntry = true;
+            if (inst.category == WaveInstCategory::IMMED) try
+                {
+                    auto type = 0;
+                    auto lookahead = next;
+                    // Apply ahead and if we dont match, then we should not exclude this
+                    for (size_t idx = inst_index; idx < wave.instructions.size() && addEntry && lookahead; idx++)
+                    {
+                        auto line2cat = lookahead->cat;
+                        auto inst2cat = wave.instructions.at(idx).category;
+
+                        if (line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP)
+                            lookahead = pctranslator->jump(*lookahead);
+                        else
+                            lookahead = pctranslator->getcode(lookahead->next);
+
+                        if (line2cat == InstCategory::DONT_KNOW || line2cat == InstCategory::SKIP) continue;
+
+                        addEntry = is_elaborate_match(inst2cat, line2cat);
+                        if (inst2cat != WaveInstCategory::IMMED && line2cat != InstCategory::VALU)
+                        {
+                            if (type != 0 && type != (int) line2cat) break;
+                            type = (int) line2cat;
+                        }
+                        idx++;
+                    }
+                }
+                catch (std::exception& e)
+                {}
+
+            if (addEntry)
+            {
+                barrier_gap.push_back({inst_index, line->addr});
+                line->cat = InstCategory::BARRIER_WAIT_EXCLUDED;
+                continue;
+            }
+        }
+
+        if (is_trivial_match(inst.category, line->cat))")
+  set(_new_3c "        if (wave.exclude_barrier_wait &&
+            (line->cat == InstCategory::BARRIER_WAIT_EXCLUDED ||
+             (!line->parsed && line->cat == InstCategory::IMMED && line->line.find(\"s_barrier_wait\") == 0)))
+        {
+            // If barrier wait was excluded, it can send an IMMED or send nothing. Look ahead to find which.
+            bool addEntry = true;
+            if (inst.category == WaveInstCategory::IMMED)
+            {
+                auto type = 0;
+                auto lookahead = next;
+                size_t idx = inst_index;
+                // Apply ahead and if we dont match, then we should not exclude this
+                while (idx < wave.instructions.size() && addEntry && lookahead)
+                {
+                    if (idx > inst_index && has_any_explicit_pc(static_cast<int>(idx))) break;
+                    auto line2cat = lookahead->cat;
+                    auto inst2cat = wave.instructions.at(idx).category;
+
+                    if (inst2cat == WaveInstCategory::TRAP)
+                    {
+                        idx++;
+                        continue;
+                    }
+
+                    if (is_skipped_category(line2cat))
+                    {
+                        try
+                        {
+                            lookahead = pctranslator->getcode(lookahead->next);
+                        }
+                        catch (...)
+                        {
+                            lookahead = nullptr;
+                        }
+                        continue;
+                    }
+
+                    addEntry = is_elaborate_match(inst2cat, line2cat);
+                    if (!addEntry) break;
+                    idx++;
+                    if (inst2cat != WaveInstCategory::IMMED && line2cat != InstCategory::VALU)
+                    {
+                        if (type != 0 && type != (int) line2cat) break;
+                        type = (int) line2cat;
+                    }
+                    try
+                    {
+                        if (line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP)
+                            lookahead = pctranslator->jump(*lookahead);
+                        else
+                            lookahead = pctranslator->getcode(lookahead->next);
+                    }
+                    catch (...)
+                    {
+                        lookahead = nullptr;
+                    }
+                }
+                if (addEntry && !lookahead && idx < wave.instructions.size() &&
+                    !has_any_explicit_pc(static_cast<int>(idx)) &&
+                    wave.instructions.at(idx).category != WaveInstCategory::WAVE_NOT_FINISHED)
+                    addEntry = false;
+            }
+
+            if (addEntry)
+            {
+                barrier_gap.push_back({inst_index, line->addr});
+                line->cat = InstCategory::BARRIER_WAIT_EXCLUDED;
+                continue;
+            }
+        }
+
+        if (is_trivial_match(inst.category, line->cat) ||
+            (line->cat == InstCategory::BARRIER_WAIT_EXCLUDED && inst.category == WaveInstCategory::IMMED))")
+  _apply_unique_replace(_src "${_old_3c}" "${_new_3c}" "stitchWave-barrier-wait-lookahead")
+
   set(_old_3 "        else if (line->cat == InstCategory::BRANCH)
         {
             if (inst.category != WaveInstCategory::JUMP) break;
@@ -477,14 +612,21 @@ inline bool is_skipped_category(InstCategory cat)
         {
             if (inst.category != WaveInstCategory::JUMP) break;
             next_failed_pc.reset();
-            try
+            if (successor_needs_target(inst_index + 1))
             {
-                next = pctranslator->jump(*line);
+                try
+                {
+                    next = pctranslator->jump(*line);
+                }
+                catch (...)
+                {
+                    notify_stitch_required_failure(bValid(line->to_line) ? line->to_line : line->addr);
+                    throw;
+                }
             }
-            catch (...)
+            else
             {
-                notify_stitch_required_failure(bValid(line->to_line) ? line->to_line : line->addr);
-                throw;
+                next = nullptr;
             }
         }")
   _apply_unique_replace(_src "${_old_3}" "${_new_3}" "stitchWave-branch-jump")
@@ -577,6 +719,36 @@ inline bool is_skipped_category(InstCategory cat)
     return {matched_count(), barrier_gap};
 }")
   _apply_unique_replace(_src "${_old_5b}" "${_new_5b}" "stitchWave-validate-remaining-pcs")
+
+  # Hunk 5c: Support excluded gfx12 s_barrier_wait at wave entry (index == 0)
+  # using wave.begin_time instead of skipping index 0.
+  set(_old_5c "        if (index <= prev_index) continue;
+
+        insts.insert(insts.end(), wave.instructions.begin() + prev_index, wave.instructions.begin() + index);
+
+        auto& previous = wave.instructions.at(index - 1);
+        auto& current = wave.instructions.at(index);
+
+        Instruction inst{};
+        inst.category = WaveInstCategory::IMMED;
+        inst.pc = pc;
+        inst.time = previous.time + previous.duration;")
+  set(_new_5c "        if (index < prev_index || (index == 0 && !insts.empty())) continue;
+
+        insts.insert(insts.end(), wave.instructions.begin() + prev_index, wave.instructions.begin() + index);
+
+        auto prev_end = index ? wave.instructions.at(index - 1).time + wave.instructions.at(index - 1).duration : wave.begin_time;
+        auto& current = wave.instructions.at(index);
+
+        Instruction inst{};
+        inst.category = WaveInstCategory::IMMED;
+        inst.pc = pc;
+        inst.time = prev_end;")
+  _apply_unique_replace(_src "${_old_5c}" "${_new_5c}" "insert-gfx12-barrier-wait-index0")
+
+  set(_old_5d "        if (wave.timeline.size() && wstates.back().duration >= current_time - inst.time && current_time >= current.time)")
+  set(_new_5d "        if (wave.timeline.size() && !wstates.empty() && wstates.back().duration >= current_time - inst.time && current_time >= current.time)")
+  _apply_unique_replace(_src "${_old_5d}" "${_new_5d}" "insert-gfx12-barrier-wait-wstates")
 
   # Hunk 6: Notify observer when Stitcher::stitch begins a wave.
   set(_old_6 "    auto stitch_rate = stitchWave(wave);")
