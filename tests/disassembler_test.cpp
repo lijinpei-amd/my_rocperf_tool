@@ -47,13 +47,26 @@ std::vector<char> code_object_bytes(const std::string& gfx) {
   return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
+// Unwraps an Expected<T> in tests, failing the test with its error text if
+// unexpected.
+template <typename T>
+T must(llvm::Expected<T> val) {
+  if (!val) {
+    ADD_FAILURE() << llvm::toString(val.takeError());
+    return T{};
+  }
+  return std::move(*val);
+}
+
 // Loads the gfx942 object and prints its s_endpgm. Building the MC stack for
 // that touches every registered piece of the target: target info, the MC
 // layer (printer, code emitter, asm backend, streamer) and the disassembler.
 std::string load_and_print_s_endpgm(Disassembler& disas) {
   if (auto err = disas.add_code_object(1, code_object_path("gfx942")))
     return llvm::toString(std::move(err));
-  return disas.find_code_object(1)->text_at(0x18);
+  auto text = disas.find_code_object(1)->text_at(0x18);
+  if (!text) return llvm::toString(text.takeError());
+  return std::move(*text);
 }
 
 // gtest's main sets up no llvm::InitLLVM, so this is a Disassembler on its
@@ -96,14 +109,17 @@ TEST(DisassemblerTest, DecodeAllDecodesEveryTextSection) {
     ASSERT_FALSE(static_cast<bool>(err)) << llvm::toString(std::move(err));
   }
 
-  disas.decode_all();
+  auto decode_err = disas.decode_all();
+  ASSERT_FALSE(static_cast<bool>(decode_err))
+      << llvm::toString(std::move(decode_err));
 
   const auto* two_texts = disas.find_code_object(1);
-  EXPECT_EQ(two_texts->text_at(0x1000), "s_nop 0");
-  EXPECT_EQ(two_texts->kind_at(0x2000), InstKind::mfma(32));
-  EXPECT_EQ(two_texts->inst_vaddrs(0x2000, 0x200c),
+  EXPECT_EQ(must(two_texts->text_at(0x1000)), "s_nop 0");
+  EXPECT_EQ(must(two_texts->kind_at(0x2000)), InstKind::mfma(32));
+  EXPECT_EQ(must(two_texts->inst_vaddrs(0x2000, 0x200c)),
             (std::vector<uint64_t>{0x2000, 0x2008, 0x200c}));
-  EXPECT_EQ(disas.find_code_object(2)->text_at(0x0), "s_barrier_signal -1");
+  EXPECT_EQ(must(disas.find_code_object(2)->text_at(0x0)),
+            "s_barrier_signal -1");
 }
 
 // A live load record, as rocprofiler-sdk reports a code object the loader
@@ -130,8 +146,8 @@ TEST(DisassemblerTest, LoadsALiveRecordOfACodeObjectInMemory) {
   ASSERT_FALSE(static_cast<bool>(err)) << llvm::toString(std::move(err));
   const auto* obj = disas.find_code_object(7);
   ASSERT_NE(obj, nullptr);
-  EXPECT_EQ(obj->text_at(0x18), "s_endpgm");
-  EXPECT_EQ(obj->kind_at(0x04), InstKind::mfma(32));
+  EXPECT_EQ(must(obj->text_at(0x18)), "s_endpgm");
+  EXPECT_EQ(must(obj->kind_at(0x04)), InstKind::mfma(32));
 }
 
 // Neither a file nor memory: there is nothing to read the code object from.
@@ -198,19 +214,19 @@ TEST_F(ObjectFileInfoTest, AnswersSizeKindAndTextAtEachVaddr) {
   };
   for (const auto& e : expected) {
     SCOPED_TRACE(e.text);
-    EXPECT_EQ(gfx942_->size_at(e.vaddr), e.size);
-    EXPECT_EQ(gfx942_->kind_at(e.vaddr), e.kind);
-    EXPECT_EQ(gfx942_->text_at(e.vaddr), e.text);
+    EXPECT_EQ(must(gfx942_->size_at(e.vaddr)), e.size);
+    EXPECT_EQ(must(gfx942_->kind_at(e.vaddr)), e.kind);
+    EXPECT_EQ(must(gfx942_->text_at(e.vaddr)), e.text);
   }
 }
 
 // gfx12 split the barrier into a signal and a wait; neither is the classic
 // s_barrier whose two trace tokens the CLI merges.
 TEST_F(ObjectFileInfoTest, Gfx12SplitBarrierIsNotClassic) {
-  EXPECT_EQ(gfx1200_->text_at(0x0), "s_barrier_signal -1");
-  EXPECT_EQ(gfx1200_->kind_at(0x0), InstKind{});
-  EXPECT_EQ(gfx1200_->kind_at(0x4), InstKind{});
-  EXPECT_EQ(gfx1200_->kind_at(0x8), InstKind{});
+  EXPECT_EQ(must(gfx1200_->text_at(0x0)), "s_barrier_signal -1");
+  EXPECT_EQ(must(gfx1200_->kind_at(0x0)), InstKind{});
+  EXPECT_EQ(must(gfx1200_->kind_at(0x4)), InstKind{});
+  EXPECT_EQ(must(gfx1200_->kind_at(0x8)), InstKind{});
 }
 
 // An MFMA's cycles are its passes in LLVM's gfx950 scheduling model, times 4:
@@ -247,38 +263,64 @@ TEST(DisassemblerTest, Gfx950MfmaCyclesComeFromTheSchedulingModel) {
   };
   for (const auto& e : expected) {
     SCOPED_TRACE(e.text);
-    EXPECT_EQ(obj->text_at(e.vaddr), e.text);
-    EXPECT_EQ(obj->kind_at(e.vaddr), e.kind);
+    EXPECT_EQ(must(obj->text_at(e.vaddr)), e.text);
+    EXPECT_EQ(must(obj->kind_at(e.vaddr)), e.kind);
   }
 }
 
 TEST_F(ObjectFileInfoTest, CopiesTextOnlyIntoABufferItFits) {
   const std::string text = "s_mov_b32 s0, 0x12345678";
   std::vector<char> buf(text.size() - 1, '#');
-  EXPECT_EQ(gfx942_->copy_text_at(0x10, buf), text.size());
+  EXPECT_EQ(must(gfx942_->copy_text_at(0x10, buf)), text.size());
   EXPECT_EQ(std::string(buf.begin(), buf.end()),
             std::string(text.size() - 1, '#'));
 
   buf.assign(text.size(), '#');
-  EXPECT_EQ(gfx942_->copy_text_at(0x10, buf), text.size());
+  EXPECT_EQ(must(gfx942_->copy_text_at(0x10, buf)), text.size());
   EXPECT_EQ(std::string(buf.begin(), buf.end()), text);
 }
 
 TEST_F(ObjectFileInfoTest, WalksARangeByInstructionNotByDword) {
-  EXPECT_EQ(gfx942_->inst_vaddrs(0x00, 0x18),
+  EXPECT_EQ(must(gfx942_->inst_vaddrs(0x00, 0x18)),
             (std::vector<uint64_t>{0x00, 0x04, 0x0c, 0x10, 0x18}));
   // An instruction counts if it starts in the range, even when `last` falls
   // inside it.
-  EXPECT_EQ(gfx942_->inst_vaddrs(0x04, 0x14),
+  EXPECT_EQ(must(gfx942_->inst_vaddrs(0x04, 0x14)),
             (std::vector<uint64_t>{0x04, 0x0c, 0x10}));
-  EXPECT_EQ(gfx942_->inst_vaddrs(0x0c, 0x0c), (std::vector<uint64_t>{0x0c}));
-  EXPECT_EQ(gfx942_->inst_vaddrs(0x10, 0x04), (std::vector<uint64_t>{}));
+  EXPECT_EQ(must(gfx942_->inst_vaddrs(0x0c, 0x0c)),
+            (std::vector<uint64_t>{0x0c}));
+  EXPECT_EQ(must(gfx942_->inst_vaddrs(0x10, 0x04)), (std::vector<uint64_t>{}));
 }
 
 TEST_F(ObjectFileInfoTest, WalksNothingOutsideTheTextSection) {
   // .text is 0x24 bytes long.
-  EXPECT_EQ(gfx942_->inst_vaddrs(0x28, 0x40), (std::vector<uint64_t>{}));
-  EXPECT_EQ(gfx942_->inst_vaddrs(0x10, 0x24), (std::vector<uint64_t>{}));
+  EXPECT_EQ(must(gfx942_->inst_vaddrs(0x28, 0x40)), (std::vector<uint64_t>{}));
+  EXPECT_EQ(must(gfx942_->inst_vaddrs(0x10, 0x24)), (std::vector<uint64_t>{}));
+}
+
+TEST_F(ObjectFileInfoTest, InvalidVaddrQueriesReturnCheckedErrors) {
+  // Outside every .text section.
+  {
+    auto res = gfx942_->text_at(0x100);
+    ASSERT_FALSE(static_cast<bool>(res));
+    EXPECT_NE(llvm::toString(res.takeError()).find("outside every .text"),
+              std::string::npos);
+  }
+  // Not dword-aligned.
+  {
+    auto res = gfx942_->size_at(0x02);
+    ASSERT_FALSE(static_cast<bool>(res));
+    EXPECT_NE(llvm::toString(res.takeError()).find("not dword-aligned"),
+              std::string::npos);
+  }
+  // Continuation dword inside 8-byte MFMA at 0x04.
+  {
+    auto res = gfx942_->kind_at(0x08);
+    ASSERT_FALSE(static_cast<bool>(res));
+    EXPECT_NE(llvm::toString(res.takeError())
+                  .find("inside a multi-dword instruction"),
+              std::string::npos);
+  }
 }
 
 TEST_F(ObjectFileInfoTest, UnknownIdFindsNothing) {
@@ -327,28 +369,28 @@ TEST_F(TwoTextSectionsTest, AnswersAtVaddrsInEitherSection) {
   };
   for (const auto& e : expected) {
     SCOPED_TRACE(e.vaddr);
-    EXPECT_EQ(obj_->size_at(e.vaddr), e.size);
-    EXPECT_EQ(obj_->kind_at(e.vaddr), e.kind);
-    EXPECT_EQ(obj_->text_at(e.vaddr), e.text);
+    EXPECT_EQ(must(obj_->size_at(e.vaddr)), e.size);
+    EXPECT_EQ(must(obj_->kind_at(e.vaddr)), e.kind);
+    EXPECT_EQ(must(obj_->text_at(e.vaddr)), e.text);
   }
 }
 
 TEST_F(TwoTextSectionsTest, WalksWithinTheSectionHoldingTheRange) {
-  EXPECT_EQ(obj_->inst_vaddrs(0x1000, 0x100c),
+  EXPECT_EQ(must(obj_->inst_vaddrs(0x1000, 0x100c)),
             (std::vector<uint64_t>{0x1000, 0x1004, 0x100c}));
-  EXPECT_EQ(obj_->inst_vaddrs(0x2000, 0x200c),
+  EXPECT_EQ(must(obj_->inst_vaddrs(0x2000, 0x200c)),
             (std::vector<uint64_t>{0x2000, 0x2008, 0x200c}));
 }
 
 TEST_F(TwoTextSectionsTest, WalksNothingOutsideOrAcrossSections) {
   // Below the low section, partly or wholly.
-  EXPECT_EQ(obj_->inst_vaddrs(0x0, 0xc), (std::vector<uint64_t>{}));
-  EXPECT_EQ(obj_->inst_vaddrs(0xffc, 0x1004), (std::vector<uint64_t>{}));
+  EXPECT_EQ(must(obj_->inst_vaddrs(0x0, 0xc)), (std::vector<uint64_t>{}));
+  EXPECT_EQ(must(obj_->inst_vaddrs(0xffc, 0x1004)), (std::vector<uint64_t>{}));
   // In the gap between them, and from one into the other.
-  EXPECT_EQ(obj_->inst_vaddrs(0x1010, 0x1ffc), (std::vector<uint64_t>{}));
-  EXPECT_EQ(obj_->inst_vaddrs(0x1004, 0x2000), (std::vector<uint64_t>{}));
+  EXPECT_EQ(must(obj_->inst_vaddrs(0x1010, 0x1ffc)), (std::vector<uint64_t>{}));
+  EXPECT_EQ(must(obj_->inst_vaddrs(0x1004, 0x2000)), (std::vector<uint64_t>{}));
   // Past the high section.
-  EXPECT_EQ(obj_->inst_vaddrs(0x2010, 0x2020), (std::vector<uint64_t>{}));
+  EXPECT_EQ(must(obj_->inst_vaddrs(0x2010, 0x2020)), (std::vector<uint64_t>{}));
 }
 
 // Each test writes its inputs into a fresh temp directory.
@@ -409,6 +451,180 @@ TEST_F(CodeObjectLoadTest, NonElfFileFailsAtLoad) {
   ASSERT_TRUE(static_cast<bool>(err));
   EXPECT_EQ(llvm::toString(std::move(err)).rfind(text + ": ", 0), 0u);
   EXPECT_EQ(disas.find_code_object(1), nullptr);
+}
+
+TEST_F(CodeObjectLoadTest, PartialTextSectionFailsAtLoadAndLeavesIdReusable) {
+  const std::string partial = code_object_path("gfx942_partial_text");
+  Disassembler disas;
+
+  // File load fails before registering the ID.
+  auto err = disas.add_code_object(1, partial);
+  ASSERT_TRUE(static_cast<bool>(err));
+  EXPECT_EQ(llvm::toString(std::move(err)),
+            partial +
+                ": section .text[0] at vaddr 0x0 has size 5 bytes, which is "
+                "not a multiple of 4");
+  EXPECT_EQ(disas.find_code_object(1), nullptr);
+
+  // The rejected ID can be reused for a valid code object.
+  auto ok = disas.add_code_object(1, code_object_path("gfx942"));
+  ASSERT_FALSE(static_cast<bool>(ok)) << llvm::toString(std::move(ok));
+  const auto* obj = disas.find_code_object(1);
+  ASSERT_NE(obj, nullptr);
+  EXPECT_EQ(must(obj->text_at(0x18)), "s_endpgm");
+
+  // Live memory load preserves the URI in its load error and leaves its ID
+  // reusable as well.
+  const auto partial_bytes = code_object_bytes("gfx942_partial_text");
+  auto live_record = memory_load_record(7, partial_bytes);
+  auto live_err = disas.add_code_object(live_record);
+  ASSERT_TRUE(static_cast<bool>(live_err));
+  EXPECT_EQ(llvm::toString(std::move(live_err)),
+            std::string(live_record.uri) +
+                ": section .text[0] at vaddr 0x0 has size 5 bytes, which is "
+                "not a multiple of 4");
+  EXPECT_EQ(disas.find_code_object(7), nullptr);
+
+  const auto valid_bytes = code_object_bytes("gfx942");
+  auto live_ok = disas.add_code_object(memory_load_record(7, valid_bytes));
+  ASSERT_FALSE(static_cast<bool>(live_ok))
+      << llvm::toString(std::move(live_ok));
+  ASSERT_NE(disas.find_code_object(7), nullptr);
+  EXPECT_EQ(must(disas.find_code_object(7)->text_at(0x18)), "s_endpgm");
+}
+
+TEST_F(CodeObjectLoadTest, InvalidLaterTextSectionFailsAtLoad) {
+  const std::string bad_second = code_object_path("gfx942_invalid_second_text");
+  Disassembler disas;
+
+  auto err = disas.add_code_object(1, bad_second);
+  ASSERT_TRUE(static_cast<bool>(err));
+  EXPECT_EQ(llvm::toString(std::move(err)),
+            bad_second +
+                ": section .text[1] at vaddr 0x2000 has size 5 bytes, which is "
+                "not a multiple of 4");
+  EXPECT_EQ(disas.find_code_object(1), nullptr);
+
+  // Reusing the rejected ID with a valid two-section object succeeds.
+  auto ok = disas.add_code_object(1, code_object_path("gfx942_two_texts"));
+  ASSERT_FALSE(static_cast<bool>(ok)) << llvm::toString(std::move(ok));
+  const auto* obj = disas.find_code_object(1);
+  ASSERT_NE(obj, nullptr);
+  EXPECT_EQ(must(obj->text_at(0x1000)), "s_nop 0");
+  EXPECT_EQ(must(obj->text_at(0x2008)), "s_barrier");
+}
+
+TEST(DisassemblerTest, EmptyTextSectionLoadsAndStaysOutOfAddressLookup) {
+  Disassembler disas;
+  auto err = disas.add_code_object(1, code_object_path("gfx942_empty_text"));
+  ASSERT_FALSE(static_cast<bool>(err)) << llvm::toString(std::move(err));
+
+  auto decode_err = disas.decode_all();
+  ASSERT_FALSE(static_cast<bool>(decode_err))
+      << llvm::toString(std::move(decode_err));
+
+  const auto* obj = disas.find_code_object(1);
+  ASSERT_NE(obj, nullptr);
+  EXPECT_EQ(must(obj->inst_vaddrs(0x0, 0x0)), (std::vector<uint64_t>{}));
+  auto query = obj->text_at(0x0);
+  ASSERT_FALSE(static_cast<bool>(query));
+  EXPECT_NE(llvm::toString(query.takeError()).find("outside every .text"),
+            std::string::npos);
+}
+
+TEST(DisassemblerTest, AlignedTruncatedInstructionFailsLazilyAndRepeatably) {
+  const std::string trunc = code_object_path("gfx942_truncated_inst");
+  Disassembler disas;
+
+  // Dword-aligned sections load lazily without decoding either section yet.
+  auto err = disas.add_code_object(1, trunc);
+  ASSERT_FALSE(static_cast<bool>(err)) << llvm::toString(std::move(err));
+  const auto* obj = disas.find_code_object(1);
+  ASSERT_NE(obj, nullptr);
+
+  // Querying valid .text[0] succeeds independently of broken .text[1].
+  EXPECT_EQ(must(obj->text_at(0x1000)), "s_endpgm");
+  EXPECT_EQ(must(obj->size_at(0x1000)), 4u);
+  EXPECT_EQ(must(obj->kind_at(0x1000)), InstKind{});
+  EXPECT_EQ(must(obj->inst_vaddrs(0x1000, 0x1000)),
+            (std::vector<uint64_t>{0x1000}));
+
+  const std::string expected_err =
+      trunc +
+      ": section .text[1] at vaddr 0x2000 offset 0x4: truncated instruction "
+      "(decoded 8 bytes, remaining 4)";
+
+  // First query into .text[1] fails without publishing partial slots.
+  auto text_res = obj->text_at(0x2000);
+  ASSERT_FALSE(static_cast<bool>(text_res));
+  EXPECT_EQ(llvm::toString(text_res.takeError()), expected_err);
+
+  // Repeated queries through every accessor and decode_all() return the exact
+  // same error.
+  auto size_res = obj->size_at(0x2004);
+  ASSERT_FALSE(static_cast<bool>(size_res));
+  EXPECT_EQ(llvm::toString(size_res.takeError()), expected_err);
+
+  auto kind_res = obj->kind_at(0x2000);
+  ASSERT_FALSE(static_cast<bool>(kind_res));
+  EXPECT_EQ(llvm::toString(kind_res.takeError()), expected_err);
+
+  std::vector<char> buf(64);
+  auto copy_res = obj->copy_text_at(0x2000, buf);
+  ASSERT_FALSE(static_cast<bool>(copy_res));
+  EXPECT_EQ(llvm::toString(copy_res.takeError()), expected_err);
+
+  auto range_res = obj->inst_vaddrs(0x2000, 0x2004);
+  ASSERT_FALSE(static_cast<bool>(range_res));
+  EXPECT_EQ(llvm::toString(range_res.takeError()), expected_err);
+
+  auto all_err = disas.decode_all();
+  ASSERT_TRUE(static_cast<bool>(all_err));
+  EXPECT_EQ(llvm::toString(std::move(all_err)), expected_err);
+
+  // Valid .text[0] remains queryable after .text[1] failed.
+  EXPECT_EQ(must(obj->text_at(0x1000)), "s_endpgm");
+}
+
+TEST(DisassemblerTest,
+     AlignedTruncatedLiteralFailsCleanlyAndCompleteTailLiteralSucceeds) {
+  const std::string trunc_lit = code_object_path("gfx942_truncated_literal");
+  Disassembler disas;
+
+  auto err = disas.add_code_object(1, trunc_lit);
+  ASSERT_FALSE(static_cast<bool>(err)) << llvm::toString(std::move(err));
+  const auto* obj = disas.find_code_object(1);
+  ASSERT_NE(obj, nullptr);
+
+  // Positive control: complete 8-byte literal instruction right at the end of
+  // a short .text[0] decodes identically through the zero-padded tail path.
+  EXPECT_EQ(must(obj->text_at(0x1000)), "s_mov_b32 s0, 0x12345678");
+  EXPECT_EQ(must(obj->size_at(0x1000)), 8u);
+  EXPECT_EQ(must(obj->kind_at(0x1000)), InstKind{});
+  EXPECT_EQ(must(obj->inst_vaddrs(0x1000, 0x1000)),
+            (std::vector<uint64_t>{0x1000}));
+
+  // Truncated literal (s_nop 0; .long 0xBE8000FF) in .text[1] must not crash
+  // inside LLVM 22.1.8's AMDGPUDisassembler::errOperand() and must return a
+  // repeatable checked error naming offset 0x4.
+  const std::string expected_err =
+      trunc_lit +
+      ": section .text[1] at vaddr 0x2000 offset 0x4: truncated instruction "
+      "(decoded 8 bytes, remaining 4)";
+  auto first = obj->text_at(0x2000);
+  ASSERT_FALSE(static_cast<bool>(first));
+  EXPECT_EQ(llvm::toString(first.takeError()), expected_err);
+
+  auto second = obj->size_at(0x2004);
+  ASSERT_FALSE(static_cast<bool>(second));
+  EXPECT_EQ(llvm::toString(second.takeError()), expected_err);
+
+  auto all_err = disas.decode_all();
+  ASSERT_TRUE(static_cast<bool>(all_err));
+  EXPECT_EQ(llvm::toString(std::move(all_err)), expected_err);
+
+  // Healthy .text[0] remains queryable after .text[1] failed.
+  EXPECT_EQ(must(obj->text_at(0x1000)), "s_mov_b32 s0, 0x12345678");
 }
 
 }  // namespace

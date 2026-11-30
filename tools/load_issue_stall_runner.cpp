@@ -93,11 +93,17 @@ struct trace_decoder_context {
   // The first raw address (code_object_id == 0) that could not be mapped to a
   // code object (from an ISA query or a nonzero raw-PC wave record).
   std::optional<uint64_t> unresolved_raw_pc_addr;
+  // The first code-object disassembly/lookup error encountered during decode
+  // (shared with WaveAnalysis's classifier).
+  std::optional<std::string>& code_object_decode_error;
   // Distinct non-NONE decoder INFO notifications in first-seen order.
   std::vector<rocprofiler_thread_trace_decoder_info_t> decoder_infos;
 
-  trace_decoder_context(const Disassembler& disas, WaveAnalysis& analysis)
-      : disas(disas), analysis(analysis) {}
+  trace_decoder_context(const Disassembler& disas, WaveAnalysis& analysis,
+                        std::optional<std::string>& code_object_decode_error)
+      : disas(disas),
+        analysis(analysis),
+        code_object_decode_error(code_object_decode_error) {}
 };
 
 std::optional<uint64_t> parse_dispatch_id_from_path(const std::string& path) {
@@ -147,16 +153,31 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
       ctx.unknown_code_object_id = pc.code_object_id;
     return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT;
   }
-  size_t text_size = obj->copy_text_at(
+  auto text_size = obj->copy_text_at(
       pc.address, llvm::MutableArrayRef<char>(isa_instruction, *isa_size));
-  if (*isa_size < text_size) {
-    *isa_size = text_size;
+  if (!text_size) {
+    if (!ctx.code_object_decode_error)
+      ctx.code_object_decode_error = llvm::toString(text_size.takeError());
+    else
+      llvm::consumeError(text_size.takeError());
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT;
+  }
+  if (*isa_size < *text_size) {
+    *isa_size = *text_size;
     return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_OUT_OF_RESOURCES;
   }
-  *isa_size = text_size;
-  *isa_memory_size = obj->size_at(pc.address);
+  auto inst_size = obj->size_at(pc.address);
+  if (!inst_size) {
+    if (!ctx.code_object_decode_error)
+      ctx.code_object_decode_error = llvm::toString(inst_size.takeError());
+    else
+      llvm::consumeError(inst_size.takeError());
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT;
+  }
+  *isa_size = *text_size;
+  *isa_memory_size = *inst_size;
   if (triggers_decoder_classifier_init(
-          std::string_view(isa_instruction, text_size))) {
+          std::string_view(isa_instruction, *text_size))) {
     ctx.classifier_initialized = true;
   }
   return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
@@ -219,15 +240,27 @@ class LoopBodies {
  public:
   explicit LoopBodies(const Disassembler& disas) : disas(disas) {}
 
-  const LoopBody& of(const BackEdge& edge) {
-    auto [it, inserted] = listed.try_emplace(edge);
-    auto& body = it->second;
-    if (!inserted) return body;
+  llvm::Expected<const LoopBody*> of(const BackEdge& edge) {
+    if (auto it = listed.find(edge); it != listed.end()) return &it->second;
     const auto* obj = disas.find_code_object(edge.code_object_id);
-    if (!obj) return body;
-    for (uint64_t vaddr : obj->inst_vaddrs(edge.target_addr, edge.source_addr))
-      body.push_back({vaddr, obj->text_at(vaddr), obj->kind_at(vaddr)});
-    return body;
+    if (!obj) {
+      return llvm::createStringError(
+          fmt::format("unknown code object id {}", edge.code_object_id));
+    }
+    auto vaddrs = obj->inst_vaddrs(edge.target_addr, edge.source_addr);
+    if (!vaddrs) return vaddrs.takeError();
+    LoopBody body;
+    body.reserve(vaddrs->size());
+    for (uint64_t vaddr : *vaddrs) {
+      auto text = obj->text_at(vaddr);
+      if (!text) return text.takeError();
+      auto kind = obj->kind_at(vaddr);
+      if (!kind) return kind.takeError();
+      body.push_back({vaddr, std::move(*text), *kind});
+    }
+    auto [it, inserted] = listed.try_emplace(edge, std::move(body));
+    (void)inserted;
+    return &it->second;
   }
 
  private:
@@ -241,13 +274,19 @@ class InstTexts {
  public:
   explicit InstTexts(const Disassembler& disas) : disas(disas) {}
 
-  std::string_view of(const rocprofiler_thread_trace_decoder_pc_t& pc) {
-    auto [it, inserted] = listed.try_emplace({pc.code_object_id, pc.address});
-    if (inserted) {
-      const auto* obj = disas.find_code_object(pc.code_object_id);
-      assert(obj && "executed instruction names an unknown code object");
-      it->second = obj->text_at(pc.address);
+  llvm::Expected<std::string_view> of(
+      const rocprofiler_thread_trace_decoder_pc_t& pc) {
+    const std::pair<uint64_t, uint64_t> key{pc.code_object_id, pc.address};
+    if (auto it = listed.find(key); it != listed.end()) return it->second;
+    const auto* obj = disas.find_code_object(pc.code_object_id);
+    if (!obj) {
+      return llvm::createStringError(
+          fmt::format("unknown code object id {}", pc.code_object_id));
     }
+    auto text = obj->text_at(pc.address);
+    if (!text) return text.takeError();
+    auto [it, inserted] = listed.try_emplace(key, std::move(*text));
+    (void)inserted;
     return it->second;
   }
 
@@ -288,20 +327,24 @@ std::vector<LoopRecord> aggregate_loops_by_back_edge(
 }
 
 // Resolve records to plain data, in the selected scope's print order.
-std::vector<LoopGroup> build_loop_groups(
+llvm::Expected<std::vector<LoopGroup>> build_loop_groups(
     const std::vector<WaveLoopInfo>& wave_loops, const LoopProfile& profile,
     LoopBodies& bodies, const ReportConfig& cfg) {
-  auto resolve = [&](const LoopRecord& record) {
-    return ReportedLoop{record,
-                        profile.metrics(record, bodies.of(record.back_edge))};
+  auto resolve = [&](const LoopRecord& record) -> llvm::Expected<ReportedLoop> {
+    auto body = bodies.of(record.back_edge);
+    if (!body) return body.takeError();
+    return ReportedLoop{record, profile.metrics(record, **body)};
   };
   std::vector<LoopGroup> groups;
   if (cfg.aggregate == AggregateScope::Wave) {
     for (const auto& wl : wave_loops) {
       LoopGroup g{AggregateScope::Wave, {wl.cu, wl.simd, wl.wave_id}, {}};
       g.loops.reserve(wl.loops.size());
-      for (const auto& dl : wl.loops)
-        g.loops.push_back(resolve({dl.back_edge, dl.stats, 1, wl.wave_index}));
+      for (const auto& dl : wl.loops) {
+        auto resolved = resolve({dl.back_edge, dl.stats, 1, wl.wave_index});
+        if (!resolved) return resolved.takeError();
+        g.loops.push_back(std::move(*resolved));
+      }
       groups.push_back(std::move(g));
     }
   } else if (cfg.aggregate == AggregateScope::SimdSlot) {
@@ -310,14 +353,21 @@ std::vector<LoopGroup> build_loop_groups(
       if (!wl.loops.empty()) slots.insert({wl.cu, wl.simd, wl.wave_id});
     for (const auto& slot : slots) {
       LoopGroup g{AggregateScope::SimdSlot, slot, {}};
-      for (const auto& record : aggregate_loops_by_back_edge(wave_loops, slot))
-        g.loops.push_back(resolve(record));
+      for (const auto& record :
+           aggregate_loops_by_back_edge(wave_loops, slot)) {
+        auto resolved = resolve(record);
+        if (!resolved) return resolved.takeError();
+        g.loops.push_back(std::move(*resolved));
+      }
       groups.push_back(std::move(g));
     }
   } else {
     LoopGroup g{AggregateScope::All, {}, {}};
-    for (const auto& record : aggregate_loops_by_back_edge(wave_loops))
-      g.loops.push_back(resolve(record));
+    for (const auto& record : aggregate_loops_by_back_edge(wave_loops)) {
+      auto resolved = resolve(record);
+      if (!resolved) return resolved.takeError();
+      g.loops.push_back(std::move(*resolved));
+    }
     groups.push_back(std::move(g));
   }
   return groups;
@@ -340,6 +390,7 @@ struct TraceSummary {
     None,
     Unreadable,          // the .att could not be read
     CodeObjectLoad,      // a code object of its run could not be loaded
+    CodeObjectDecode,    // a code object .text section failed to decode
     UnknownCodeObject,   // it names a code object its run lacks
     UnresolvedRawPc,     // it names a raw PC (code_object_id == 0)
     DecoderError,        // rocprof_trace_decoder_parse_data returned an error
@@ -397,15 +448,30 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
     summary.failure = TraceSummary::Failure::CodeObjectLoad;
     return false;
   }
+  // First code-object disassembly/lookup error seen during decode or analysis.
+  std::optional<std::string> code_object_decode_error;
+  auto record_decode_error = [&](llvm::Error err) {
+    if (!code_object_decode_error)
+      code_object_decode_error = llvm::toString(std::move(err));
+    else
+      llvm::consumeError(std::move(err));
+  };
   // A PC in a code object the run lacks is none of the kinds: the decoder,
   // unable to read the instruction, cannot have taken it for anything. The
   // ISA callback has failed the trace for it anyway.
   WaveAnalysis analysis(
-      options, [disas](const rocprofiler_thread_trace_decoder_pc_t& pc) {
+      options, [disas, &record_decode_error](
+                   const rocprofiler_thread_trace_decoder_pc_t& pc) {
         const auto* obj = disas->find_code_object(pc.code_object_id);
-        return obj ? obj->kind_at(pc.address) : InstKind{};
+        if (!obj) return InstKind{};
+        auto kind = obj->kind_at(pc.address);
+        if (!kind) {
+          record_decode_error(kind.takeError());
+          return InstKind{};
+        }
+        return *kind;
       });
-  trace_decoder_context decoder_ctx(*disas, analysis);
+  trace_decoder_context decoder_ctx(*disas, analysis, code_object_decode_error);
   {
     PHASE_TIMER("trace setup + I/O");
     auto att_data = out_dir.read_att_data(att_path);
@@ -458,6 +524,10 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
            "error: {}: names unresolved raw PC 0x{:x} (code object id 0)\n",
            att_path.path, *decoder_ctx.unresolved_raw_pc_addr);
   }
+  if (code_object_decode_error) {
+    writef(summary.diagnostics, "error: {}: code object decode failed: {}\n",
+           att_path.path, *code_object_decode_error);
+  }
   if (parse_res != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS) {
     const char* status_str = rocprof_trace_decoder_get_status_string(parse_res);
     writef(summary.diagnostics,
@@ -473,6 +543,10 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
   }
   if (decoder_ctx.unresolved_raw_pc_addr) {
     summary.failure = TraceSummary::Failure::UnresolvedRawPc;
+    return false;
+  }
+  if (code_object_decode_error) {
+    summary.failure = TraceSummary::Failure::CodeObjectDecode;
     return false;
   }
 
@@ -492,7 +566,12 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
 
   if (run_options.decode_all_insts) {
     PHASE_TIMER("decode_all_insts");
-    disas->decode_all();
+    if (auto err = disas->decode_all()) {
+      writef(summary.diagnostics, "error: {}: code object decode failed: {}\n",
+             att_path.path, llvm::toString(std::move(err)));
+      summary.failure = TraceSummary::Failure::CodeObjectDecode;
+      return false;
+    }
   }
 
   {
@@ -504,20 +583,26 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
               });
   }
 
-  summary.counts = result.counts;
-
   {
     PHASE_TIMER("loop report");
     if (options.detect_loops) {
       LoopBodies bodies(*disas);
+      auto groups =
+          build_loop_groups(result.wave_loops, result.profile, bodies, cfg);
+      if (!groups) {
+        writef(summary.diagnostics,
+               "error: {}: code object decode failed: {}\n", att_path.path,
+               llvm::toString(groups.takeError()));
+        summary.failure = TraceSummary::Failure::CodeObjectDecode;
+        return false;
+      }
       TraceLoopReport report;
       report.prefix = att_path.prefix;
       report.dispatch_id = summary.dispatch_id;
       report.se_id = att_path.se_id;
       report.counts = result.counts;
       report.simd_filter = options.simd;
-      report.groups =
-          build_loop_groups(result.wave_loops, result.profile, bodies, cfg);
+      report.groups = std::move(*groups);
       render_loop_report(out, cfg, report);
     } else if (result.inst_profile) {
       InstTexts texts(*disas);
@@ -528,11 +613,23 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
       report.counts = result.counts;
       report.simd_filter = options.simd;
       report.groups = std::move(*result.inst_profile).groups();
-      for (auto& group : report.groups)
-        for (auto& row : group.rows) row.text = texts.of(row.pc);
+      for (auto& group : report.groups) {
+        for (auto& row : group.rows) {
+          auto text = texts.of(row.pc);
+          if (!text) {
+            writef(summary.diagnostics,
+                   "error: {}: code object decode failed: {}\n", att_path.path,
+                   llvm::toString(text.takeError()));
+            summary.failure = TraceSummary::Failure::CodeObjectDecode;
+            return false;
+          }
+          row.text = *text;
+        }
+      }
       render_inst_report(out, cfg, report);
     }
   }
+  summary.counts = result.counts;
   return decoder_ctx.classifier_initialized;
 }
 
@@ -736,8 +833,9 @@ int run_cli(const std::string& att_output_dir_path, ReportConfig cfg,
     uint64_t tot_filtered = 0;
     uint64_t no_wave_traces = 0, filtered_only_traces = 0;
     uint64_t unreadable_traces = 0, rejected_traces = 0;
-    uint64_t code_object_load_traces = 0, unknown_code_object_traces = 0;
-    uint64_t unresolved_raw_pc_traces = 0, decoder_error_traces = 0;
+    uint64_t code_object_load_traces = 0, code_object_decode_traces = 0;
+    uint64_t unknown_code_object_traces = 0, unresolved_raw_pc_traces = 0;
+    uint64_t decoder_error_traces = 0;
     // A dispatch is loop-free only if some SE decoded waves, none found a
     // loop, and no SE failed; per-SE slots would otherwise report the same
     // dispatch repeatedly, including dispatches whose loops all landed in
@@ -760,6 +858,9 @@ int run_cli(const std::string& att_output_dir_path, ReportConfig cfg,
           break;
         case TraceSummary::Failure::CodeObjectLoad:
           code_object_load_traces++;
+          break;
+        case TraceSummary::Failure::CodeObjectDecode:
+          code_object_decode_traces++;
           break;
         case TraceSummary::Failure::UnknownCodeObject:
           unknown_code_object_traces++;
@@ -794,10 +895,10 @@ int run_cli(const std::string& att_output_dir_path, ReportConfig cfg,
       d.waves += s.counts.waves;
       d.loops += s.counts.loops;
     }
-    const uint64_t failed_traces = unreadable_traces + code_object_load_traces +
-                                   unknown_code_object_traces +
-                                   unresolved_raw_pc_traces +
-                                   decoder_error_traces + rejected_traces;
+    const uint64_t failed_traces =
+        unreadable_traces + code_object_load_traces +
+        code_object_decode_traces + unknown_code_object_traces +
+        unresolved_raw_pc_traces + decoder_error_traces + rejected_traces;
     const uint64_t n_reported = n_traces - failed_traces;
 
     std::string summary_out;
@@ -818,6 +919,10 @@ int run_cli(const std::string& att_output_dir_path, ReportConfig cfg,
              "[summary] {} of {} trace(s) not decoded: a code object of "
              "their run could not be loaded\n",
              code_object_load_traces, n_traces);
+    if (code_object_decode_traces)
+      writef(summary_out,
+             "[summary] {} of {} trace(s) failed to decode a code object\n",
+             code_object_decode_traces, n_traces);
     if (unknown_code_object_traces)
       writef(summary_out,
              "[summary] {} of {} trace(s) name a code object their run "

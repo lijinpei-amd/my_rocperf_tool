@@ -28,6 +28,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "rocprofiler-sdk/callback_tracing.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cctype>
 #include <cmath>
@@ -37,6 +38,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -113,6 +115,8 @@ class SubTargetContext {
     return *mc_dis_asm;
   }
 
+  size_t max_inst_length() const { return max_inst_bytes; }
+
   // Renders one instruction to text, trimmed. The result points into a scratch
   // buffer that the next call overwrites -- copy it to keep it longer.
   llvm::StringRef print_inst(const llvm::MCInst& inst) const;
@@ -135,6 +139,7 @@ class SubTargetContext {
   // An InstClass per opcode, -1 until first queried. Bytes rather than
   // std::optional, so filling a table of every opcode is one memset.
   mutable std::vector<int8_t> classes;
+  size_t max_inst_bytes = 0;
   // Declaration order is lifetime order. The streamer holds a
   // formatted_raw_ostream over inst_stream, an inst printer and code emitter
   // over mc_instr_info/mc_ctx, and an asm backend over sub_target, so it must
@@ -159,6 +164,7 @@ SubTargetContext::SubTargetContext(const Disassembler& disas,
 
   sub_target.reset(target->createMCSubtargetInfo(triple, mcpu, features));
   assert(sub_target);
+  max_inst_bytes = asm_info.getMaxInstLength(sub_target.get());
   mc_instr_info.reset(target->createMCInstrInfo());
   classes.assign(mc_instr_info->getNumOpcodes(), -1);
   mc_ctx = std::make_unique<llvm::MCContext>(triple, &asm_info, &reg_info,
@@ -224,11 +230,13 @@ struct ObjectFileInfo::Slot {
 };
 
 struct ObjectFileInfo::Section {
-  uint64_t start_addr;
-  uint64_t byte_size;
+  size_t text_index = 0;
+  uint64_t start_addr = 0;
+  uint64_t byte_size = 0;
   // Points into the owning ObjectFileInfo's buffer.
-  const uint8_t* bytes;
+  const uint8_t* bytes = nullptr;
   bool is_decoded = false;
+  std::optional<std::string> decode_error;
   std::vector<Slot> slots;
 
   bool contains(uint64_t vaddr) const {
@@ -271,14 +279,27 @@ llvm::Expected<ObjectFileInfo> ObjectFileInfo::load(
                 llvm::utohexstr(march) + ")");
 
   std::vector<Section> sections;
+  size_t text_section_index = 0;
   for (const auto& section : elf.sections()) {
     auto name = section.getName();
     if (!name) return fail(llvm::toString(name.takeError()));
     if (*name != ".text") continue;
     auto contents = section.getContents();
     if (!contents) return fail(llvm::toString(contents.takeError()));
+    const size_t sec_idx = text_section_index++;
+    const uint64_t start_addr = section.getAddress();
+    const uint64_t byte_size = contents->size();
+    if (byte_size % 4 != 0) {
+      return fail("section .text[" + llvm::Twine(sec_idx) + "] at vaddr 0x" +
+                  llvm::utohexstr(start_addr) + " has size " +
+                  llvm::Twine(byte_size) +
+                  " bytes, which is not a multiple of 4");
+    }
+    // Empty .text sections are valid and kept out of address lookup so they
+    // cannot shadow a non-empty section sharing the same vaddr.
+    if (byte_size == 0) continue;
     sections.push_back(
-        {section.getAddress(), contents->size(), contents->bytes_begin()});
+        {sec_idx, start_addr, byte_size, contents->bytes_begin()});
   }
   llvm::sort(sections, [](const Section& a, const Section& b) {
     return a.start_addr < b.start_addr;
@@ -296,15 +317,44 @@ ObjectFileInfo::Section* ObjectFileInfo::find_section(uint64_t vaddr) const {
   return it->contains(vaddr) ? &*it : nullptr;
 }
 
-void ObjectFileInfo::ensure_section_decoded(Section& sec) const {
-  if (LLVM_LIKELY(sec.is_decoded)) return;
-  sec.slots.resize(sec.byte_size / 4);
+llvm::Error ObjectFileInfo::ensure_section_decoded(Section& sec) const {
+  if (LLVM_LIKELY(sec.is_decoded)) return llvm::Error::success();
+  if (sec.decode_error) return llvm::createStringError(*sec.decode_error);
 
+  auto fail_at = [&](uint64_t offset, const llvm::Twine& reason) {
+    std::string msg = (buffer->getBufferIdentifier() + ": section .text[" +
+                       llvm::Twine(sec.text_index) + "] at vaddr 0x" +
+                       llvm::utohexstr(sec.start_addr) + " offset 0x" +
+                       llvm::utohexstr(offset) + ": " + reason)
+                          .str();
+    sec.decode_error = msg;
+    return llvm::createStringError(msg);
+  };
+
+  // Stage into temporary storage so a failed decode never publishes partial
+  // slots into `sec.slots`.
+  const size_t max_inst_bytes = sub_target_ctx->max_inst_length();
+  std::vector<uint8_t> padded;
+  std::vector<Slot> staged(sec.byte_size / 4);
   uint64_t offset = 0;
   while (offset < sec.byte_size) {
-    uint64_t inst_size;
-    llvm::ArrayRef<uint8_t> bytes{sec.bytes + offset, sec.byte_size - offset};
-    auto& slot = sec.slots[offset / 4];
+    const uint64_t remaining = sec.byte_size - offset;
+    uint64_t inst_size = 0;
+    llvm::ArrayRef<uint8_t> bytes;
+    if (remaining < max_inst_bytes) {
+      // LLVM 22.1.8's AMDGPUDisassembler clears CommentStream at the end of
+      // tryDecodeInst() before decodeImmOperands() reads trailing literals, so
+      // a truncated literal at section end dereferences null CommentStream in
+      // errOperand(). Zero-padding short tails up to the subtarget's max
+      // instruction length avoids that crash path while letting the
+      // `inst_size > remaining` check below reject any truncated instruction.
+      padded.assign(max_inst_bytes, 0);
+      std::memcpy(padded.data(), sec.bytes + offset, remaining);
+      bytes = padded;
+    } else {
+      bytes = llvm::ArrayRef<uint8_t>(sec.bytes + offset, remaining);
+    }
+    auto& slot = staged[offset / 4];
     // Decode at the ELF vaddr, which is also the space every queried address
     // lives in -- the trace decoder subtracts the code object's load delta
     // before reporting a PC. MC only consults this address to symbolize
@@ -314,60 +364,112 @@ void ObjectFileInfo::ensure_section_decoded(Section& sec) const {
     // reports; runtime addresses would need the delta added back.
     auto status = sub_target_ctx->get_mc_disassembler().getInstruction(
         slot.inst, inst_size, bytes, sec.start_addr + offset, llvm::nulls());
-    assert(status == llvm::MCDisassembler::Success);
-    (void)status;
+    if (status != llvm::MCDisassembler::Success)
+      return fail_at(offset, "failed to decode instruction");
+    if (inst_size == 0 || inst_size % 4 != 0) {
+      return fail_at(offset, "invalid decoded instruction size " +
+                                 llvm::Twine(inst_size) + " bytes (remaining " +
+                                 llvm::Twine(remaining) + ")");
+    }
+    if (inst_size > remaining) {
+      return fail_at(offset, "truncated instruction (decoded " +
+                                 llvm::Twine(inst_size) + " bytes, remaining " +
+                                 llvm::Twine(remaining) + ")");
+    }
     slot.inst_size = static_cast<uint32_t>(inst_size);
     offset += inst_size;
   }
+  sec.slots = std::move(staged);
   sec.is_decoded = true;
+  return llvm::Error::success();
 }
 
-const ObjectFileInfo::Slot& ObjectFileInfo::slot_at(uint64_t vaddr) const {
+llvm::Expected<const ObjectFileInfo::Slot*> ObjectFileInfo::slot_at(
+    uint64_t vaddr) const {
   if (LLVM_UNLIKELY(!(hot_section && hot_section->contains(vaddr)))) {
     hot_section = find_section(vaddr);
-    assert(hot_section && "vaddr outside every .text section");
+    if (!hot_section) {
+      return llvm::createStringError(buffer->getBufferIdentifier() +
+                                     ": vaddr 0x" + llvm::utohexstr(vaddr) +
+                                     " is outside every .text section");
+    }
   }
-  ensure_section_decoded(*hot_section);
-  size_t slot_idx = (vaddr - hot_section->start_addr) / 4;
-  assert(slot_idx < hot_section->slots.size());
+  if (auto err = ensure_section_decoded(*hot_section)) return std::move(err);
+  const uint64_t offset = vaddr - hot_section->start_addr;
+  if (offset % 4 != 0) {
+    return llvm::createStringError(
+        buffer->getBufferIdentifier() + ": section .text[" +
+        llvm::Twine(hot_section->text_index) + "] vaddr 0x" +
+        llvm::utohexstr(vaddr) + " is not dword-aligned");
+  }
+  const size_t slot_idx = static_cast<size_t>(offset / 4);
+  if (slot_idx >= hot_section->slots.size()) {
+    return llvm::createStringError(
+        buffer->getBufferIdentifier() + ": section .text[" +
+        llvm::Twine(hot_section->text_index) + "] vaddr 0x" +
+        llvm::utohexstr(vaddr) + " is out of range");
+  }
   const auto& slot = hot_section->slots[slot_idx];
-  assert(slot.inst_size > 0 && "vaddr inside a multi-dword instruction");
-  return slot;
+  if (slot.inst_size == 0) {
+    return llvm::createStringError(
+        buffer->getBufferIdentifier() + ": section .text[" +
+        llvm::Twine(hot_section->text_index) + "] vaddr 0x" +
+        llvm::utohexstr(vaddr) + " lies inside a multi-dword instruction");
+  }
+  return &slot;
 }
 
-uint32_t ObjectFileInfo::size_at(uint64_t vaddr) const {
-  return slot_at(vaddr).inst_size;
+llvm::Expected<uint32_t> ObjectFileInfo::size_at(uint64_t vaddr) const {
+  auto slot = slot_at(vaddr);
+  if (!slot) return slot.takeError();
+  return (*slot)->inst_size;
 }
 
-InstKind ObjectFileInfo::kind_at(uint64_t vaddr) const {
-  return sub_target_ctx->kind_of(slot_at(vaddr).inst);
+llvm::Expected<InstKind> ObjectFileInfo::kind_at(uint64_t vaddr) const {
+  auto slot = slot_at(vaddr);
+  if (!slot) return slot.takeError();
+  return sub_target_ctx->kind_of((*slot)->inst);
 }
 
-std::string ObjectFileInfo::text_at(uint64_t vaddr) const {
-  return sub_target_ctx->print_inst(slot_at(vaddr).inst).str();
+llvm::Expected<std::string> ObjectFileInfo::text_at(uint64_t vaddr) const {
+  auto slot = slot_at(vaddr);
+  if (!slot) return slot.takeError();
+  return sub_target_ctx->print_inst((*slot)->inst).str();
 }
 
-size_t ObjectFileInfo::copy_text_at(uint64_t vaddr,
-                                    llvm::MutableArrayRef<char> buf) const {
-  auto text = sub_target_ctx->print_inst(slot_at(vaddr).inst);
+llvm::Expected<size_t> ObjectFileInfo::copy_text_at(
+    uint64_t vaddr, llvm::MutableArrayRef<char> buf) const {
+  auto slot = slot_at(vaddr);
+  if (!slot) return slot.takeError();
+  auto text = sub_target_ctx->print_inst((*slot)->inst);
   if (text.size() <= buf.size())
     std::memcpy(buf.data(), text.data(), text.size());
   return text.size();
 }
 
-std::vector<uint64_t> ObjectFileInfo::inst_vaddrs(uint64_t first,
-                                                  uint64_t last) const {
+llvm::Expected<std::vector<uint64_t>> ObjectFileInfo::inst_vaddrs(
+    uint64_t first, uint64_t last) const {
   std::vector<uint64_t> vaddrs;
-  const auto* sec = find_section(first);
+  Section* sec = find_section(first);
   if (!sec || !sec->contains(last)) return vaddrs;
-  // `last` lies inside the section, so the walk cannot run off its end.
-  for (uint64_t vaddr = first; vaddr <= last; vaddr += size_at(vaddr))
+  if (auto err = ensure_section_decoded(*sec)) return std::move(err);
+  if (first > last) return vaddrs;
+  // `last` lies inside `sec`, so the walk cannot run off its end.
+  for (uint64_t vaddr = first; vaddr <= last;) {
+    auto slot = slot_at(vaddr);
+    if (!slot) return slot.takeError();
     vaddrs.push_back(vaddr);
+    if (vaddr > last - (*slot)->inst_size) break;
+    vaddr += (*slot)->inst_size;
+  }
   return vaddrs;
 }
 
-void ObjectFileInfo::decode_all_sections() const {
-  for (auto& sec : sections) ensure_section_decoded(sec);
+llvm::Error ObjectFileInfo::decode_all_sections() const {
+  for (auto& sec : sections) {
+    if (auto err = ensure_section_decoded(sec)) return err;
+  }
+  return llvm::Error::success();
 }
 
 namespace {
@@ -461,8 +563,17 @@ const ObjectFileInfo* Disassembler::find_code_object(uint64_t id) const {
   return it != object_files.end() ? &it->second : nullptr;
 }
 
-void Disassembler::decode_all() const {
-  for (const auto& [id, obj] : object_files) obj.decode_all_sections();
+llvm::Error Disassembler::decode_all() const {
+  // Decode in deterministic code-object-id order so the first error reported
+  // does not depend on unordered_map iteration order.
+  std::vector<uint64_t> ids;
+  ids.reserve(object_files.size());
+  for (const auto& [id, _] : object_files) ids.push_back(id);
+  std::sort(ids.begin(), ids.end());
+  for (uint64_t id : ids) {
+    if (auto err = object_files.at(id).decode_all_sections()) return err;
+  }
+  return llvm::Error::success();
 }
 
 const SubTargetContext& Disassembler::get_sub_target_context(

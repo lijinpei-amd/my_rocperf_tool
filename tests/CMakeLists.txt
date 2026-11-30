@@ -33,6 +33,8 @@ function(add_test_code_object name mcpu)
 endfunction()
 add_test_code_object(gfx942 gfx942)
 add_test_code_object(gfx942_classifier gfx942)
+add_test_code_object(gfx942_partial_text gfx942)
+add_test_code_object(gfx942_empty_text gfx942)
 add_test_code_object(gfx950 gfx950)
 add_test_code_object(gfx1200 gfx1200)
 # The address changes match section names as assembled, before the rename.
@@ -40,6 +42,18 @@ add_test_code_object(gfx942_two_texts gfx942
     --change-section-address .text=0x2000
     --change-section-address .text.low=0x1000
     --rename-section .text.low=.text)
+add_test_code_object(gfx942_invalid_second_text gfx942
+    --change-section-address .text=0x1000
+    --change-section-address .text.bad=0x2000
+    --rename-section .text.bad=.text)
+add_test_code_object(gfx942_truncated_inst gfx942
+    --change-section-address .text=0x1000
+    --change-section-address .text.trunc=0x2000
+    --rename-section .text.trunc=.text)
+add_test_code_object(gfx942_truncated_literal gfx942
+    --change-section-address .text=0x1000
+    --change-section-address .text.trunc_lit=0x2000
+    --rename-section .text.trunc_lit=.text)
 add_custom_target(test_code_objects DEPENDS ${test_code_objects})
 
 # Unit tests against the core library's module interfaces. Built by default so

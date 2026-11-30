@@ -86,9 +86,10 @@ class SubTargetContext;
 // nothing downstream needs the object's runtime load address.
 //
 // The per-vaddr queries take the vaddr of an instruction's first byte in one
-// of the object's .text sections, and assert otherwise. A section is decoded
-// whole on its first query, after which a query costs a section bounds check
-// and a slot index. Not thread-safe; see Disassembler.
+// of the object's .text sections and return a checked llvm::Expected error if
+// the vaddr is invalid or the section fails to decode. A dword-aligned section
+// is decoded whole on its first query, after which a query costs a section
+// bounds check and a slot index. Not thread-safe; see Disassembler.
 class ObjectFileInfo {
  public:
   ObjectFileInfo(ObjectFileInfo&&);
@@ -96,22 +97,25 @@ class ObjectFileInfo {
 
   // Encoded size in bytes: 4, or more for an instruction that carries a
   // literal or a 64-bit encoding.
-  uint32_t size_at(uint64_t vaddr) const;
+  llvm::Expected<uint32_t> size_at(uint64_t vaddr) const;
   // The class comes from the opcode; an MFMA's cycles come from this ISA's
   // LLVM scheduling model, resolved for the instruction's operands.
-  InstKind kind_at(uint64_t vaddr) const;
+  llvm::Expected<InstKind> kind_at(uint64_t vaddr) const;
   // The instruction as LLVM prints it, trimmed. The trace decoder classifies
   // instructions by this text, so its exact bytes are part of the contract.
-  std::string text_at(uint64_t vaddr) const;
+  llvm::Expected<std::string> text_at(uint64_t vaddr) const;
   // The same text, copied into `buf` only if it fits. Returns its length
   // either way, so a caller can grow its buffer and ask again without a heap
   // allocation per instruction.
-  size_t copy_text_at(uint64_t vaddr, llvm::MutableArrayRef<char> buf) const;
+  llvm::Expected<size_t> copy_text_at(uint64_t vaddr,
+                                      llvm::MutableArrayRef<char> buf) const;
 
   // The vaddrs of the instructions starting in [first, last], in order,
   // walking from the one at `first`. Empty unless a single .text section
-  // holds both ends.
-  std::vector<uint64_t> inst_vaddrs(uint64_t first, uint64_t last) const;
+  // holds both ends; returns an error if that section fails to decode or
+  // `first` is not an instruction start.
+  llvm::Expected<std::vector<uint64_t>> inst_vaddrs(uint64_t first,
+                                                    uint64_t last) const;
 
  private:
   friend class Disassembler;
@@ -123,16 +127,17 @@ class ObjectFileInfo {
   ObjectFileInfo(std::unique_ptr<llvm::MemoryBuffer> buffer,
                  std::vector<Section> sections,
                  const SubTargetContext& sub_target_ctx);
-  // Fails with "<buffer name>: <reason>": not an ELF file, not AMDGPU, or an
-  // ISA (e_flags machine) missing from comgr-isa-metadata.def.
+  // Fails with "<buffer name>: <reason>": not an ELF file, not AMDGPU, an ISA
+  // (e_flags machine) missing from comgr-isa-metadata.def, or a .text section
+  // whose byte size is not a multiple of 4.
   static llvm::Expected<ObjectFileInfo> load(
       Disassembler& disas, std::unique_ptr<llvm::MemoryBuffer> buffer);
 
   Section* find_section(uint64_t vaddr) const;
-  void ensure_section_decoded(Section& sec) const;
-  void decode_all_sections() const;
+  llvm::Error ensure_section_decoded(Section& sec) const;
+  llvm::Error decode_all_sections() const;
   // The decoded instruction at vaddr, found through hot_section.
-  const Slot& slot_at(uint64_t vaddr) const;
+  llvm::Expected<const Slot*> slot_at(uint64_t vaddr) const;
 
   std::unique_ptr<llvm::MemoryBuffer> buffer;
   // Sorted by vaddr. Decoding fills them through the const queries.
@@ -166,9 +171,9 @@ class Disassembler {
 
   // Loads a code object, from a file or a live load record, under `id`. Fails
   // with "<path or uri>: <reason>" if it cannot be read, is not an AMDGPU ELF
-  // object, or has an ISA missing from comgr-isa-metadata.def; `id` then
-  // stays unknown. An id already present keeps its code object, and the new
-  // one is not read.
+  // object, has an ISA missing from comgr-isa-metadata.def, or has a .text
+  // section whose byte count is not a multiple of 4; `id` then stays unknown.
+  // An id already present keeps its code object, and the new one is not read.
   llvm::Error add_code_object(uint64_t id, const std::string& file_path);
   llvm::Error add_code_object(
       const rocprofiler_callback_tracing_code_object_load_data_t& load_data);
@@ -178,8 +183,8 @@ class Disassembler {
   const ObjectFileInfo* find_code_object(uint64_t id) const;
 
   // Decodes every .text section of every code object now instead of on its
-  // first query.
-  void decode_all() const;
+  // first query, returning the first section decode error encountered.
+  llvm::Error decode_all() const;
 
  private:
   friend class ObjectFileInfo;

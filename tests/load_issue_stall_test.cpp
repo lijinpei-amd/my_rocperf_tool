@@ -159,10 +159,18 @@ TEST_F(LoadIssueStallTest, TriggersDecoderClassifierInitPredicate) {
   ASSERT_FALSE(static_cast<bool>(err)) << llvm::toString(std::move(err));
   const auto* obj = disas.find_code_object(1);
   ASSERT_NE(obj, nullptr);
-  EXPECT_FALSE(triggers_decoder_classifier_init(obj->text_at(kAddrVNop)));
-  EXPECT_FALSE(triggers_decoder_classifier_init(obj->text_at(kAddrSBranch)));
-  EXPECT_FALSE(triggers_decoder_classifier_init(obj->text_at(kAddrSCBranch)));
-  EXPECT_TRUE(triggers_decoder_classifier_init(obj->text_at(kAddrSEndpgm)));
+  auto text_or_fail = [&](uint64_t addr) -> std::string {
+    auto res = obj->text_at(addr);
+    if (!res) {
+      ADD_FAILURE() << llvm::toString(res.takeError());
+      return {};
+    }
+    return std::move(*res);
+  };
+  EXPECT_FALSE(triggers_decoder_classifier_init(text_or_fail(kAddrVNop)));
+  EXPECT_FALSE(triggers_decoder_classifier_init(text_or_fail(kAddrSBranch)));
+  EXPECT_FALSE(triggers_decoder_classifier_init(text_or_fail(kAddrSCBranch)));
+  EXPECT_TRUE(triggers_decoder_classifier_init(text_or_fail(kAddrSEndpgm)));
 }
 
 struct HandoffRecorder {
@@ -1226,6 +1234,358 @@ TEST_F(LoadIssueStallTest,
           << serial.out;
     }
   }
+}
+
+TEST_F(LoadIssueStallTest,
+       CodeObjectDecodeFailureInIsaCallbackAndReportLookupsPreservesHealthy) {
+  constexpr uint64_t kValidAddr = 0x1000;
+  constexpr uint64_t kBrokenAddr = 0x2000;
+  add_code_object("run", 1, "gfx942_truncated_inst");
+  const std::string co_path =
+      (root_ / "run_gfx942_code_object_id_1.out").string();
+  add_trace("run", 0, 1, "good0");
+  const std::string isa_fail_path = add_trace("run", 1, 1, "isa_fail_recover");
+  const std::string text_fail_path = add_trace("run", 2, 1, "report_text_fail");
+  add_trace("run", 3, 1, "good3");
+
+  auto make_decode_fn = []() -> DecodeTraceFn {
+    return [](rocprof_trace_decoder_se_data_callback_t se_cb,
+              rocprof_trace_decoder_trace_callback_t trace_cb,
+              rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata) {
+      const std::string tag = read_se_bytes(se_cb, userdata);
+      if (tag == "isa_fail_recover") {
+        // INFO precedes an ISA lookup into the broken section .text[1]; the
+        // parser catches the callback error, delivers a wave on valid 0x1000,
+        // and still returns SUCCESS. The runner must preserve the INFO and
+        // fail this trace with the code-object decode cause.
+        auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE;
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1,
+                 userdata);
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, {kBrokenAddr, 1}),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        WaveBuilder wb;
+        wb.inst(kValidAddr, kImmed);
+        auto w = wb.wave();
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      }
+      if (tag == "report_text_fail") {
+        // Queries only valid 0x1000 during decode, then delivers a wave
+        // referencing broken 0x2000 so InstTexts (report rendering) hits the
+        // lazy decode error before committing counts or output.
+        EXPECT_EQ(query_isa(isa_cb, userdata, {kValidAddr, 1}),
+                  ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+        WaveBuilder wb;
+        wb.inst(kBrokenAddr, kSalu);
+        auto w = wb.wave();
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      }
+
+      EXPECT_EQ(query_isa(isa_cb, userdata, {kValidAddr, 1}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      WaveBuilder wb;
+      wb.inst(kValidAddr, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+  };
+
+  CliRunOptions serial_opts;
+  serial_opts.jobs = 1;
+  serial_opts.decode_fn = make_decode_fn();
+  auto serial =
+      invoke(static_json_config(), static_inst_options(), serial_opts);
+
+  CliRunOptions parallel_opts;
+  parallel_opts.jobs = 4;
+  parallel_opts.decode_fn = make_decode_fn();
+  auto parallel =
+      invoke(static_json_config(), static_inst_options(), parallel_opts);
+
+  EXPECT_EQ(serial.exit_code, 1);
+  EXPECT_EQ(parallel.exit_code, 1);
+  EXPECT_EQ(serial.out, parallel.out);
+  EXPECT_EQ(serial.err, parallel.err);
+
+  const std::string decode_reason =
+      co_path +
+      ": section .text[1] at vaddr 0x2000 offset 0x4: truncated instruction "
+      "(decoded 8 bytes, remaining 4)";
+  const std::string expected_err =
+      "WARNING: " + isa_fail_path + ": " +
+      rocprof_trace_decoder_get_info_string(
+          ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE) +
+      "\n"
+      "error: " +
+      isa_fail_path + ": code object decode failed: " + decode_reason +
+      "\n"
+      "error: " +
+      text_fail_path + ": code object decode failed: " + decode_reason +
+      "\n"
+      "[summary] 2 trace(s), 2 waves, 2 instructions decoded\n"
+      "[summary] 2 of 4 trace(s) failed to decode a code object\n";
+  EXPECT_EQ(serial.err, expected_err);
+
+  EXPECT_NE(serial.out.find("\"se_id\":0"), std::string::npos) << serial.out;
+  EXPECT_EQ(serial.out.find("\"se_id\":1"), std::string::npos) << serial.out;
+  EXPECT_EQ(serial.out.find("\"se_id\":2"), std::string::npos) << serial.out;
+  EXPECT_NE(serial.out.find("\"se_id\":3"), std::string::npos) << serial.out;
+
+  // Also verify LoopBodies propagation when a loop lands in broken .text[1].
+  ReportConfig loop_cfg;
+  loop_cfg.report = ReportKind::LoopDetail;
+  loop_cfg.aggregate = AggregateScope::All;
+  loop_cfg.format = ReportFormat::Json;
+  WaveAnalysisOptions loop_opts;
+  loop_opts.detect_loops = true;
+  loop_opts.aggregate = AggregateScope::All;
+  CliRunOptions loop_run_opts;
+  loop_run_opts.jobs = 2;
+  loop_run_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t se_cb,
+                               rocprof_trace_decoder_trace_callback_t trace_cb,
+                               rocprof_trace_decoder_isa_callback_t isa_cb,
+                               void* userdata) {
+    const std::string tag = read_se_bytes(se_cb, userdata);
+    EXPECT_EQ(query_isa(isa_cb, userdata, {kValidAddr, 1}),
+              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    WaveBuilder wb;
+    if (tag == "report_text_fail") {
+      // Self-loop at broken 0x2000 exercises LoopBodies::of error propagation.
+      wb.at(kBrokenAddr, kJump, 0, 4).at(kBrokenAddr, kNext, 4, 4);
+    } else {
+      wb.at(kValidAddr, kJump, 0, 4).at(kValidAddr, kNext, 4, 4);
+    }
+    auto w = wb.wave();
+    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+  };
+  auto loop_res = invoke(loop_cfg, loop_opts, loop_run_opts);
+  EXPECT_EQ(loop_res.exit_code, 1);
+  EXPECT_NE(loop_res.err.find("error: " + text_fail_path +
+                              ": code object decode failed: " + decode_reason),
+            std::string::npos)
+      << loop_res.err;
+  EXPECT_NE(loop_res.err.find("[summary] 3 trace(s), 3 waves, 6 instructions"),
+            std::string::npos)
+      << loop_res.err;
+  EXPECT_NE(
+      loop_res.err.find("[summary] 1 of 4 trace(s) failed to decode a code"),
+      std::string::npos)
+      << loop_res.err;
+
+  // Also verify WaveAnalysis's classifier (kind_at) propagates decode errors
+  // independently of report rendering (ReportKind::None + contiguous
+  // MESSAGE+IMMED at broken 0x2000 invokes kind_at during barrier coalescing).
+  ReportConfig none_cfg;
+  none_cfg.report = ReportKind::None;
+  WaveAnalysisOptions none_opts;
+  none_opts.detect_loops = false;
+  CliRunOptions cls_run_opts;
+  cls_run_opts.jobs = 2;
+  cls_run_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t se_cb,
+                              rocprof_trace_decoder_trace_callback_t trace_cb,
+                              rocprof_trace_decoder_isa_callback_t isa_cb,
+                              void* userdata) {
+    const std::string tag = read_se_bytes(se_cb, userdata);
+    EXPECT_EQ(query_isa(isa_cb, userdata, {kValidAddr, 1}),
+              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    WaveBuilder wb;
+    if (tag == "report_text_fail") {
+      wb.at(kBrokenAddr, kMessage, 0, 4).at(kBrokenAddr, kImmed, 4, 4);
+    } else {
+      wb.inst(kValidAddr, kImmed);
+    }
+    auto w = wb.wave();
+    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+  };
+  auto cls_res = invoke(none_cfg, none_opts, cls_run_opts);
+  EXPECT_EQ(cls_res.exit_code, 1);
+  EXPECT_TRUE(cls_res.out.empty());
+  EXPECT_NE(cls_res.err.find("error: " + text_fail_path +
+                             ": code object decode failed: " + decode_reason),
+            std::string::npos)
+      << cls_res.err;
+  EXPECT_NE(cls_res.err.find("[summary] 3 trace(s), 3 waves, 3 instructions"),
+            std::string::npos)
+      << cls_res.err;
+  EXPECT_NE(
+      cls_res.err.find("[summary] 1 of 4 trace(s) failed to decode a code"),
+      std::string::npos)
+      << cls_res.err;
+}
+
+TEST_F(LoadIssueStallTest,
+       DecodeAllInstsFailureSuppressesAffectedRunAndPreservesHealthyRun) {
+  constexpr uint64_t kValidAddr = 0x1000;
+  add_code_object("a", 1, "gfx942_truncated_inst");
+  const std::string a_co_path =
+      (root_ / "a_gfx942_code_object_id_1.out").string();
+  const std::string a_trace_path = add_trace("a", 0, 1, "run_a");
+
+  add_code_object("b", 1, "gfx942_classifier");
+  add_trace("b", 0, 1, "run_b");
+
+  auto make_decode_fn = []() -> DecodeTraceFn {
+    return [](rocprof_trace_decoder_se_data_callback_t se_cb,
+              rocprof_trace_decoder_trace_callback_t trace_cb,
+              rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata) {
+      const std::string tag = read_se_bytes(se_cb, userdata);
+      const uint64_t addr = (tag == "run_a") ? kValidAddr : kAddrSEndpgm;
+      EXPECT_EQ(query_isa(isa_cb, userdata, {addr, 1}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      WaveBuilder wb;
+      wb.inst(addr, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+  };
+
+  // Without --decode_all_insts, lazy decoding never touches run "a"'s broken
+  // .text[1], so both runs succeed.
+  {
+    CliRunOptions lazy_opts;
+    lazy_opts.jobs = 2;
+    lazy_opts.decode_all_insts = false;
+    lazy_opts.decode_fn = make_decode_fn();
+    auto lazy = invoke(static_json_config(), static_inst_options(), lazy_opts);
+    EXPECT_EQ(lazy.exit_code, 0);
+    EXPECT_EQ(lazy.err,
+              "[summary] 2 trace(s), 2 waves, 2 instructions decoded\n");
+  }
+
+  // With --decode_all_insts, run "a" fails before committing counts or output,
+  // while healthy run "b" still reports cleanly across worker counts.
+  CliRunOptions serial_opts;
+  serial_opts.jobs = 1;
+  serial_opts.decode_all_insts = true;
+  serial_opts.decode_fn = make_decode_fn();
+  auto serial =
+      invoke(static_json_config(), static_inst_options(), serial_opts);
+
+  CliRunOptions parallel_opts;
+  parallel_opts.jobs = 4;
+  parallel_opts.decode_all_insts = true;
+  parallel_opts.decode_fn = make_decode_fn();
+  auto parallel =
+      invoke(static_json_config(), static_inst_options(), parallel_opts);
+
+  EXPECT_EQ(serial.exit_code, 1);
+  EXPECT_EQ(parallel.exit_code, 1);
+  EXPECT_EQ(serial.out, parallel.out);
+  EXPECT_EQ(serial.err, parallel.err);
+
+  const std::string expected_err =
+      "error: " + a_trace_path + ": code object decode failed: " + a_co_path +
+      ": section .text[1] at vaddr 0x2000 offset 0x4: truncated instruction "
+      "(decoded 8 bytes, remaining 4)\n"
+      "[summary] 1 trace(s), 1 waves, 1 instructions decoded\n"
+      "[summary] 1 of 2 trace(s) failed to decode a code object\n";
+  EXPECT_EQ(serial.err, expected_err);
+  EXPECT_EQ(serial.out.find("\"prefix\":\"a\""), std::string::npos)
+      << serial.out;
+  EXPECT_NE(serial.out.find("\"prefix\":\"b\""), std::string::npos)
+      << serial.out;
+}
+
+TEST_F(LoadIssueStallTest,
+       PartialTextCodeObjectFailsAtLoadAndPreservesHealthyRun) {
+  add_code_object("a", 1, "gfx942_partial_text");
+  const std::string a_co_path =
+      (root_ / "a_gfx942_code_object_id_1.out").string();
+  add_trace("a", 0, 1, "run_a");
+
+  add_code_object("b", 1, "gfx942_classifier");
+  add_trace("b", 0, 1, "run_b");
+
+  CliRunOptions run_opts;
+  run_opts.jobs = 2;
+  run_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
+                          rocprof_trace_decoder_trace_callback_t trace_cb,
+                          rocprof_trace_decoder_isa_callback_t isa_cb,
+                          void* userdata) {
+    EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    WaveBuilder wb;
+    wb.inst(kAddrSEndpgm, kImmed);
+    auto w = wb.wave();
+    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+  };
+
+  auto res = invoke(static_json_config(), static_inst_options(), run_opts);
+  EXPECT_EQ(res.exit_code, 1);
+  EXPECT_NE(
+      res.err.find("error: " + a_co_path +
+                   ": section .text[0] at vaddr 0x0 has size 5 bytes, which "
+                   "is not a multiple of 4\n"),
+      std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("[summary] 1 trace(s), 1 waves, 1 instructions"),
+            std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("1 of 2 trace(s) not decoded: a code object of their "
+                         "run could not be loaded"),
+            std::string::npos)
+      << res.err;
+  EXPECT_EQ(res.out.find("\"prefix\":\"a\""), std::string::npos) << res.out;
+  EXPECT_NE(res.out.find("\"prefix\":\"b\""), std::string::npos) << res.out;
+}
+
+TEST_F(LoadIssueStallTest,
+       TruncatedLiteralCodeObjectFailsCleanlyThroughRunnerAndPreservesHealthy) {
+  constexpr uint64_t kValidAddr = 0x1000;
+  constexpr uint64_t kBrokenAddr = 0x2000;
+  add_code_object("a", 1, "gfx942_truncated_literal");
+  const std::string a_co_path =
+      (root_ / "a_gfx942_code_object_id_1.out").string();
+  const std::string a_bad_trace = add_trace("a", 0, 1, "bad_lit");
+  add_trace("a", 1, 1, "good_lit");
+
+  auto make_decode_fn = []() -> DecodeTraceFn {
+    return [](rocprof_trace_decoder_se_data_callback_t se_cb,
+              rocprof_trace_decoder_trace_callback_t trace_cb,
+              rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata) {
+      const std::string tag = read_se_bytes(se_cb, userdata);
+      if (tag == "bad_lit") {
+        // Exercises the exact truncated literal (0xBE8000FF) through the ISA
+        // callback with parser recovery: must not crash and must fail trace 0.
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, {kBrokenAddr, 1}),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      }
+      // Exercises the complete 8-byte literal at section end (.text[0]).
+      EXPECT_EQ(query_isa(isa_cb, userdata, {kValidAddr, 1}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      WaveBuilder wb;
+      wb.inst(kValidAddr, kSalu);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+  };
+
+  CliRunOptions opts;
+  opts.jobs = 2;
+  opts.decode_fn = make_decode_fn();
+  auto res = invoke(static_json_config(), static_inst_options(), opts);
+  EXPECT_EQ(res.exit_code, 1);
+  EXPECT_EQ(res.err,
+            "error: " + a_bad_trace +
+                ": code object decode failed: " + a_co_path +
+                ": section .text[1] at vaddr 0x2000 offset 0x4: truncated "
+                "instruction (decoded 8 bytes, remaining 4)\n"
+                "[summary] 1 trace(s), 1 waves, 1 instructions decoded\n"
+                "[summary] 1 of 2 trace(s) failed to decode a code object\n");
+  EXPECT_EQ(res.out.find("\"se_id\":0"), std::string::npos) << res.out;
+  EXPECT_NE(res.out.find("\"se_id\":1"), std::string::npos) << res.out;
+  EXPECT_NE(res.out.find("s_mov_b32 s0, 0x12345678"), std::string::npos)
+      << res.out;
 }
 
 }  // namespace
