@@ -2862,6 +2862,100 @@ TEST(DetectLoopsTest, VaryingEndpointReachabilityStaysLinear) {
   }
 }
 
+// A partial wave starting at the inner closing branch and taking a visible
+// in-range forward jump to the outer closing branch must keep pass tracking
+// active and report 3 inner / 2 outer passes (matching the full-prefix trace).
+TEST(DetectLoopsTest,
+     MidLoopPartialStartWithForwardJumpBetweenLatchesPreservesNesting) {
+  constexpr uint64_t kHeader = 0x100;
+  constexpr uint64_t kInnerLatch = 0x104;
+  constexpr uint64_t kOuterLatch = 0x110;
+  constexpr BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterLatch, kHeader};
+
+  for (bool has_header_prefix : {false, true}) {
+    SCOPED_TRACE(has_header_prefix ? "full-prefix" : "partial-mid-loop");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    if (has_header_prefix) rec(kHeader, kSalu);
+    rec(kInnerLatch, kNext);
+    rec(0x108, kJump);
+    rec(kOuterLatch, kJump);
+    rec(kHeader, kSalu);
+    rec(kInnerLatch, kJump);
+    rec(kHeader, kSalu);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/false);
+    const DetectedLoop* inner = nullptr;
+    const DetectedLoop* outer = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner = &loop;
+      if (loop.back_edge == kOuter) outer = &loop;
+    }
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(outer, nullptr);
+    EXPECT_EQ(inner->stats.iteration_count, 3u);
+    EXPECT_EQ(outer->stats.iteration_count, 2u);
+  }
+}
+
+// A shared-header loop with many closing branches whose pass falls through all
+// branches already establishes every pair's order directly; transitive closure
+// must skip redundant O(n^3) walks while preserving exact loop metrics.
+TEST(DetectLoopsTest, DenseSharedHeaderTransitiveClosureAvoidsCubicWalks) {
+  for (uint64_t n : {128u, 256u, 512u, 1024u}) {
+    SCOPED_TRACE(n);
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    insts.reserve(4u * n + 4u);
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    for (uint64_t i = 1; i < n; ++i) {
+      rec(0x100, kJump);
+      rec(0x100 + i * 4u, kJump);
+    }
+    for (bool taken : {true, false}) {
+      rec(0x100, kJump);
+      for (uint64_t i = 1; i <= n; ++i) {
+        rec(0x100 + i * 4u, (i == n && taken) ? kJump : kNext);
+      }
+    }
+    rec(0x104 + n * 4u, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    ASSERT_EQ(info.loops.size(), static_cast<size_t>(n));
+    EXPECT_EQ(detail::last_detect_loops_transitive_visits(), 0u);
+    for (const auto& loop : info.loops) {
+      const uint64_t i = (loop.back_edge.source_addr - 0x100u) / 4u;
+      ASSERT_GE(i, 1u);
+      ASSERT_LE(i, n);
+      EXPECT_EQ(loop.stats.iteration_count, n + 2u - i);
+      EXPECT_EQ(loop.stats.total_inst_count,
+                (i == n) ? (4u * n) : (n + 1u + 3u * i));
+    }
+  }
+}
+
 // Placing an outer exit guard past both closing branches (0x138 > 0x12c) and
 // reaching it on the final pass from a different conditional branch (0x124 ->
 // 0x138, or via cold trampoline 0x124 -> 0x130 -> 0x138) must retain the exit

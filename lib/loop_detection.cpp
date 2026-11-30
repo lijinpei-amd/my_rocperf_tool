@@ -16,11 +16,15 @@
 namespace my_rocperf_tool {
 namespace {
 thread_local uint64_t g_last_reachability_visits = 0;
+thread_local uint64_t g_last_transitive_visits = 0;
 }  // namespace
 
 namespace detail {
 uint64_t last_detect_loops_reachability_visits() {
   return g_last_reachability_visits;
+}
+uint64_t last_detect_loops_transitive_visits() {
+  return g_last_transitive_visits;
 }
 }  // namespace detail
 
@@ -31,6 +35,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
 WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
                           bool wave_complete) {
   g_last_reachability_visits = 0;
+  g_last_transitive_visits = 0;
   WaveLoopInfo result;
   result.cu = wave.cu;
   result.simd = wave.simd;
@@ -930,9 +935,15 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
             }
           }
         } else {
+          const bool is_in_range_forward_jump =
+              inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP &&
+              next_pc && next_pc->first == inst_key.first &&
+              next_pc->second > inst_key.second &&
+              in_header_range(header, *next_pc);
           should_retire =
               !in_any_edge || ps.last_was_exit_guard ||
-              inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP ||
+              (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP &&
+               !is_in_range_forward_jump) ||
               ((inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED ||
                 inst.category ==
                     ROCPROFILER_THREAD_TRACE_DECODER_INST_MESSAGE) &&
@@ -1045,50 +1056,164 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       return false;
     };
 
-    auto close_transitively = [&](const llvm::SmallVector<BackEdge, 2>& edges) {
+    auto close_transitively =
+        [&](const llvm::SmallVector<BackEdge, 2>& edges) -> bool {
       const size_t n = edges.size();
-      if (n < 3 || exits_into.size() < 2) return;
-      llvm::SmallVector<llvm::SmallVector<size_t, 2>, 8> adj(n);
+      if (n < 3 || exits_into.size() < 2) return false;
+      const size_t words = (n + 63u) / 64u;
+      std::vector<uint64_t> ordered_bits(n * words, 0);
+      std::vector<llvm::SmallVector<size_t, 2>> adj(n);
       size_t edge_count = 0;
+      size_t missing_pairs = 0;
       for (size_t u = 0; u < n; ++u) {
-        for (size_t v = 0; v < n; ++v) {
-          if (u != v && exits_into.count({edges[u], edges[v]}) != 0) {
+        ordered_bits[u * words + (u >> 6)] |= uint64_t{1} << (u & 63u);
+        for (size_t v = u + 1; v < n; ++v) {
+          const bool uv = exits_into.count({edges[u], edges[v]}) != 0;
+          const bool vu = exits_into.count({edges[v], edges[u]}) != 0;
+          if (uv) {
             adj[u].push_back(v);
             ++edge_count;
           }
-        }
-      }
-      if (edge_count < 2) return;
-      llvm::SmallVector<uint8_t, 16> visited;
-      llvm::SmallVector<size_t, 8> worklist;
-      for (size_t src = 0; src < n; ++src) {
-        if (adj[src].empty()) continue;
-        visited.assign(n, 0);
-        visited[src] = 1;
-        worklist.clear();
-        for (size_t nxt : adj[src]) {
-          if (!visited[nxt]) {
-            visited[nxt] = 1;
-            worklist.push_back(nxt);
+          if (vu) {
+            adj[v].push_back(u);
+            ++edge_count;
+          }
+          if (uv || vu) {
+            ordered_bits[u * words + (v >> 6)] |= uint64_t{1} << (v & 63u);
+            ordered_bits[v * words + (u >> 6)] |= uint64_t{1} << (u & 63u);
+          } else {
+            ++missing_pairs;
           }
         }
-        while (!worklist.empty()) {
-          size_t cur = worklist.pop_back_val();
-          for (size_t nxt : adj[cur]) {
-            if (!visited[nxt]) {
-              visited[nxt] = 1;
-              if (exits_into.count({edges[nxt], edges[src]}) == 0)
-                exits_into.insert({edges[src], edges[nxt]});
-              worklist.push_back(nxt);
+      }
+      if (missing_pairs == 0) return true;
+      if (edge_count < 2) return false;
+
+      // Condense SCCs iteratively (Tarjan) so SCC IDs are in reverse
+      // topological order (every SCC edge su -> sw has su > sw).
+      std::vector<uint32_t> disc(n, 0);
+      std::vector<uint32_t> low(n, 0);
+      std::vector<uint32_t> scc_id(n, 0);
+      std::vector<uint8_t> on_stack(n, 0);
+      std::vector<uint32_t> tarjan_stack;
+      tarjan_stack.reserve(n);
+      uint32_t timer = 0;
+      uint32_t num_sccs = 0;
+      struct TarjanFrame {
+        size_t u;
+        size_t edge_idx;
+      };
+      std::vector<TarjanFrame> call_stack;
+      call_stack.reserve(n);
+      for (size_t start = 0; start < n; ++start) {
+        if (disc[start] != 0) continue;
+        disc[start] = low[start] = ++timer;
+        tarjan_stack.push_back(static_cast<uint32_t>(start));
+        on_stack[start] = 1;
+        call_stack.push_back({start, 0});
+        while (!call_stack.empty()) {
+          auto& f = call_stack.back();
+          const size_t u = f.u;
+          if (f.edge_idx < adj[u].size()) {
+            const size_t w = adj[u][f.edge_idx++];
+            ++g_last_transitive_visits;
+            if (disc[w] == 0) {
+              disc[w] = low[w] = ++timer;
+              tarjan_stack.push_back(static_cast<uint32_t>(w));
+              on_stack[w] = 1;
+              call_stack.push_back({w, 0});
+            } else if (on_stack[w]) {
+              low[u] = std::min(low[u], disc[w]);
+            }
+          } else {
+            if (low[u] == disc[u]) {
+              const uint32_t cid = num_sccs++;
+              for (;;) {
+                const uint32_t x = tarjan_stack.back();
+                tarjan_stack.pop_back();
+                on_stack[x] = 0;
+                scc_id[x] = cid;
+                if (x == u) break;
+              }
+            }
+            const uint32_t low_u = low[u];
+            call_stack.pop_back();
+            if (!call_stack.empty()) {
+              auto& parent = call_stack.back();
+              low[parent.u] = std::min(low[parent.u], low_u);
             }
           }
         }
       }
+
+      // Compute vertex-level reachability bitsets per SCC in reverse
+      // topological order (su = 0 .. num_sccs - 1), sorting outgoing SCC edges
+      // by decreasing SCC ID (topological order) so transitive shortcuts skip
+      // redundant bitset ORs in O(1).
+      std::vector<llvm::SmallVector<uint32_t, 1>> scc_members(num_sccs);
+      for (size_t u = 0; u < n; ++u)
+        scc_members[scc_id[u]].push_back(static_cast<uint32_t>(u));
+      const size_t scc_words = (num_sccs + 63u) / 64u;
+      std::vector<uint64_t> scc_reach(num_sccs * scc_words, 0);
+      std::vector<uint64_t> vert_reach(num_sccs * words, 0);
+      std::vector<uint32_t> seen_mark(num_sccs, ~0u);
+      llvm::SmallVector<uint32_t, 8> scc_out;
+      for (uint32_t su = 0; su < num_sccs; ++su) {
+        uint64_t* srow = scc_reach.data() + static_cast<size_t>(su) * scc_words;
+        uint64_t* vrow = vert_reach.data() + static_cast<size_t>(su) * words;
+        for (uint32_t u : scc_members[su])
+          vrow[u >> 6] |= uint64_t{1} << (u & 63u);
+        scc_out.clear();
+        for (uint32_t u : scc_members[su]) {
+          for (size_t w : adj[u]) {
+            const uint32_t sw = scc_id[w];
+            if (su != sw && seen_mark[sw] != su) {
+              seen_mark[sw] = su;
+              scc_out.push_back(sw);
+            }
+          }
+        }
+        std::sort(scc_out.begin(), scc_out.end(), std::greater<uint32_t>());
+        for (uint32_t sw : scc_out) {
+          ++g_last_transitive_visits;
+          if ((srow[sw >> 6] & (uint64_t{1} << (sw & 63u))) != 0) continue;
+          srow[sw >> 6] |= uint64_t{1} << (sw & 63u);
+          const uint64_t* sw_srow =
+              scc_reach.data() + static_cast<size_t>(sw) * scc_words;
+          for (size_t k = 0; k < scc_words; ++k) srow[k] |= sw_srow[k];
+          const uint64_t* sw_vrow =
+              vert_reach.data() + static_cast<size_t>(sw) * words;
+          for (size_t k = 0; k < words; ++k) vrow[k] |= sw_vrow[k];
+        }
+      }
+
+      for (size_t src = 0; src < n; ++src) {
+        const uint64_t* vrow =
+            vert_reach.data() + static_cast<size_t>(scc_id[src]) * words;
+        const uint64_t* orow = ordered_bits.data() + src * words;
+        for (size_t k = 0; k < words; ++k) {
+          uint64_t cand = vrow[k] & ~orow[k];
+          while (cand != 0) {
+            const unsigned bit = static_cast<unsigned>(__builtin_ctzll(cand));
+            cand &= cand - 1u;
+            const size_t dst = (k << 6) + bit;
+            if (exits_into.count({edges[dst], edges[src]}) == 0) {
+              exits_into.insert({edges[src], edges[dst]});
+              ordered_bits[src * words + (dst >> 6)] |= uint64_t{1}
+                                                        << (dst & 63u);
+              ordered_bits[dst * words + (src >> 6)] |= uint64_t{1}
+                                                        << (src & 63u);
+              --missing_pairs;
+            }
+          }
+        }
+      }
+      return missing_pairs == 0;
     };
 
     for (const HeaderKey& header : shared_headers) {
       const auto& edges = edges_by_header[header];
-      close_transitively(edges);
+      if (close_transitively(edges)) continue;
 
       bool any_post_exit = false;
       bool any_non_taken = false;

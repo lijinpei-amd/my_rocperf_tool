@@ -4155,6 +4155,211 @@ TEST_F(
           }
         }
       }
+
+      // (x) Reversed (VALU, s_waitcnt) right after a single-token gfx9
+      //     s_barrier must run lookahead and preserve s_endpgm.
+      for (bool pair : {false, true}) {
+        for (bool swap : {false, true}) {
+          SCOPED_TRACE(
+              (pair ? std::string("paired-") : std::string("single-")) +
+              (swap ? "swapped" : "ordered"));
+          auto svc = std::make_shared<Gfx9InlineSvc>();
+          svc->code = {"s_barrier", "v_add_u32 v0, v1, v2",
+                       "s_waitcnt vmcnt(0)", "s_endpgm"};
+          int info_count = 0;
+          auto info_cb = [](rocprofiler_thread_trace_decoder_record_type_t t,
+                            void*, uint64_t, void* userdata) {
+            if (t == ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO)
+              ++(*static_cast<int*>(userdata));
+            return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+          };
+          Stitcher stitcher(svc, info_cb, &info_count);
+          stitcher.setgfxip(9);
+          WaveDataInternal w(0, 0, 0, 0, {0, 1}, false);
+          w.bIsComplete = true;
+          int t = 0;
+          auto emit = [&](WaveInstCategory cat) {
+            w.instructions.emplace_back(t, cat, 4, 0);
+            t += 4;
+          };
+          emit(WaveInstCategory::MSG);
+          if (pair) emit(WaveInstCategory::IMMED);
+          emit(swap ? WaveInstCategory::IMMED : WaveInstCategory::VALU);
+          emit(swap ? WaveInstCategory::VALU : WaveInstCategory::IMMED);
+          emit(WaveInstCategory::IMMED);
+          w.end_time = t;
+          stitcher.stitch(w);
+          EXPECT_EQ(info_count, 0);
+          std::vector<uint64_t> expected =
+              pair ? std::vector<uint64_t>{0u, 0u, 4u, 8u, 12u}
+                   : std::vector<uint64_t>{0u, 4u, 8u, 12u};
+          ASSERT_EQ(w.instructions.size(), expected.size());
+          for (size_t j = 0; j < expected.size(); ++j) {
+            EXPECT_EQ(w.instructions[j].pc.code_object_id, 1u);
+            EXPECT_EQ(w.instructions[j].pc.address, expected[j]);
+          }
+        }
+      }
+
+      // (y) Partial gfx9 barrier chain and partial gfx12 IMMED chain tails
+      //     (both bare incomplete and WAVE_NOT_FINISHED) must align cleanly.
+      auto noop_cb = [](rocprofiler_thread_trace_decoder_record_type_t, void*,
+                        uint64_t, void*) {
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      };
+      for (int nbar : {1, 2, 6}) {
+        for (int mode : {0, 1, 2}) {
+          const bool complete = (mode == 2);
+          const bool wnf = (mode == 1);
+          auto svc = std::make_shared<Gfx9InlineSvc>();
+          svc->code = {"s_barrier", "s_waitcnt vmcnt(0)"};
+          for (int i = 0; i < nbar; ++i) svc->code.push_back("s_barrier");
+          svc->code.push_back("s_endpgm");
+          Stitcher stitcher(svc, noop_cb, nullptr);
+          stitcher.setgfxip(9);
+          WaveDataInternal w(0, 0, 0, 0, {0, 1}, false);
+          w.bIsComplete = complete;
+          int t = 0;
+          auto emit = [&](WaveInstCategory cat) {
+            w.instructions.emplace_back(t, cat, 4, 0);
+            t += 4;
+          };
+          emit(WaveInstCategory::MSG);
+          emit(WaveInstCategory::IMMED);
+          emit(WaveInstCategory::MSG);
+          if (complete) {
+            for (int i = 1; i < nbar; ++i) emit(WaveInstCategory::IMMED);
+            emit(WaveInstCategory::IMMED);
+          } else if (wnf) {
+            emit(WaveInstCategory::WAVE_NOT_FINISHED);
+          }
+          w.end_time = t;
+          stitcher.stitch(w);
+          const size_t attributed =
+              complete ? svc->code.size() : static_cast<size_t>(3);
+          ASSERT_EQ(w.instructions.size(), attributed + (wnf ? 1u : 0u));
+          for (size_t j = 0; j < attributed; ++j) {
+            EXPECT_EQ(w.instructions[j].pc.code_object_id, 1u);
+            EXPECT_EQ(w.instructions[j].pc.address, 4u * j);
+          }
+          if (wnf) {
+            EXPECT_EQ(w.instructions.back().pc.code_object_id, 0u);
+            EXPECT_EQ(w.instructions.back().pc.address, 0u);
+          }
+        }
+      }
+      for (int tail : {1, 2, 6}) {
+        for (int mode : {0, 1, 2}) {
+          const bool complete = (mode == 2);
+          const bool wnf = (mode == 1);
+          auto svc = std::make_shared<Gfx9InlineSvc>();
+          svc->code = {"s_barrier_wait 0", "s_nop 0", "v_nop"};
+          for (int i = 0; i < tail; ++i) svc->code.push_back("s_nop 0");
+          svc->code.push_back("s_endpgm");
+          Stitcher stitcher(svc, noop_cb, nullptr);
+          stitcher.setgfxip(12);
+          WaveDataInternal w(0, 0, 0, 0, {0, 1}, true);
+          w.bIsComplete = complete;
+          int t = 16;
+          auto emit = [&](WaveInstCategory cat) {
+            w.instructions.emplace_back(t, cat, 4, 1);
+            t += 4;
+          };
+          emit(WaveInstCategory::IMMED);
+          emit(WaveInstCategory::VALU);
+          emit(WaveInstCategory::IMMED);
+          if (complete) {
+            for (int i = 1; i < tail; ++i) emit(WaveInstCategory::IMMED);
+            emit(WaveInstCategory::MSG);
+          } else if (wnf) {
+            emit(WaveInstCategory::WAVE_NOT_FINISHED);
+          }
+          w.end_time = t;
+          stitcher.stitch(w);
+          const size_t attributed =
+              complete ? svc->code.size() : static_cast<size_t>(4);
+          ASSERT_EQ(w.instructions.size(), attributed + (wnf ? 1u : 0u));
+          EXPECT_EQ(w.instructions[0].pc.address, 0u);
+          EXPECT_EQ(w.instructions[0].duration, 16);
+          for (size_t j = 0; j < attributed; ++j) {
+            EXPECT_EQ(w.instructions[j].pc.code_object_id, 1u);
+            EXPECT_EQ(w.instructions[j].pc.address, 4u * j);
+          }
+          if (wnf) {
+            EXPECT_EQ(w.instructions.back().pc.code_object_id, 0u);
+            EXPECT_EQ(w.instructions.back().pc.address, 0u);
+          }
+        }
+      }
+      // Partial gfx12 wave with recorded s_barrier_wait before unexecuted
+      // s_endpgm must keep the recorded IMMED on s_barrier_wait (not s_endpgm).
+      for (bool wnf : {false, true}) {
+        auto svc = std::make_shared<Gfx9InlineSvc>();
+        svc->code = {"s_barrier_wait 0", "s_endpgm"};
+        Stitcher stitcher(svc, noop_cb, nullptr);
+        stitcher.setgfxip(12);
+        WaveDataInternal w(0, 0, 0, 0, {0, 1}, true);
+        w.bIsComplete = false;
+        w.instructions.emplace_back(16, WaveInstCategory::IMMED, 4, 1);
+        if (wnf)
+          w.instructions.emplace_back(20, WaveInstCategory::WAVE_NOT_FINISHED,
+                                      0, 0);
+        w.end_time = 20;
+        stitcher.stitch(w);
+        ASSERT_EQ(w.instructions.size(), wnf ? 2u : 1u);
+        EXPECT_EQ(w.instructions[0].pc.code_object_id, 1u);
+        EXPECT_EQ(w.instructions[0].pc.address, 0u);
+        EXPECT_EQ(w.instructions[0].duration, 4);
+        EXPECT_EQ(w.instructions[0].stall, 1);
+        if (wnf) {
+          EXPECT_EQ(w.instructions[1].pc.code_object_id, 0u);
+          EXPECT_EQ(w.instructions[1].pc.address, 0u);
+        }
+      }
+
+      // (z) Repeated multi-barrier + s_waitcnt groups must bound gfx9
+      //     lookahead to each chain's valid rank interval [r_lo, r_hi] instead
+      //     of scanning down from r_end (O(N) states vs ~654k at n=512).
+      for (int m : {0, 4, 12, 28}) {
+        constexpr int kGroups = 512;
+        auto svc = std::make_shared<Gfx9InlineSvc>();
+        Stitcher stitcher(svc, noop_cb, nullptr);
+        stitcher.setgfxip(9);
+        WaveDataInternal w(0, 0, 0, 0, {0, 1}, false);
+        w.bIsComplete = true;
+        int t = 0;
+        auto emit = [&](WaveInstCategory cat) {
+          w.instructions.emplace_back(t, cat, 4, 0);
+          t += 4;
+        };
+        for (int j = 0; j < kGroups; ++j) {
+          svc->code.push_back("s_barrier");
+          emit(WaveInstCategory::MSG);
+          if (m & 4) {
+            svc->code.push_back("s_barrier");
+            emit(WaveInstCategory::IMMED);
+          }
+          if (m & 8) {
+            svc->code.push_back("s_barrier");
+            emit(WaveInstCategory::MSG);
+          }
+          if (m & 16) {
+            svc->code.push_back("s_barrier");
+            emit(WaveInstCategory::IMMED);
+          }
+          svc->code.push_back("s_waitcnt vmcnt(0)");
+          emit(WaveInstCategory::IMMED);
+        }
+        svc->code.push_back("s_endpgm");
+        emit(WaveInstCategory::IMMED);
+        w.end_time = t;
+        stitcher.stitch(w);
+        ASSERT_EQ(w.instructions.size(), svc->code.size());
+        EXPECT_EQ(w.instructions.back().pc.address,
+                  4u * static_cast<uint64_t>(svc->code.size() - 1));
+        EXPECT_LE(my_rocperf_tool_last_stitch_gfx9_align_states(),
+                  static_cast<uint64_t>(24 * kGroups + 64));
+      }
     }
   }
 

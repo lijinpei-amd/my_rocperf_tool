@@ -106,6 +106,9 @@ namespace detail {
 /// the current thread's most recent `detect_loops` call (for deterministic
 /// algorithmic-complexity testing without widening public result structs).
 uint64_t last_detect_loops_reachability_visits();
+/// Number of edge visits performed by `close_transitively` during the current
+/// thread's most recent `detect_loops` call.
+uint64_t last_detect_loops_transitive_visits();
 }  // namespace detail
 
 }  // namespace my_rocperf_tool
