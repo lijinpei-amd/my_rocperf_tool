@@ -73,6 +73,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
   };
   if (has_shared_header) {
     llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 4>> seen_exit;
+    llvm::DenseMap<BackEdge, uint64_t> taken_counts;
+    llvm::DenseMap<BackEdge, uint64_t> non_taken_counts;
     for (size_t i = 0; i < wave.instructions_size; i++) {
       const auto& inst = wave.instructions_array[i];
       if (is_null_pc(inst)) {
@@ -99,9 +101,44 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
             if (!(prev_edge == edge) && !is_exits_into(prev_edge, edge))
               exits_into.emplace_back(prev_edge, edge);
           }
-          if (!(taken && *taken == edge) && !jump_before_null &&
-              std::find(exited.begin(), exited.end(), edge) == exited.end()) {
-            exited.push_back(edge);
+          if (taken && *taken == edge) {
+            taken_counts[edge]++;
+          } else if (!jump_before_null) {
+            non_taken_counts[edge]++;
+            if (std::find(exited.begin(), exited.end(), edge) == exited.end())
+              exited.push_back(edge);
+          }
+        }
+      }
+    }
+
+    // When an inner loop exits early (before reaching its unconditional
+    // back-edge), direct closing-branch exit order observes neither direction
+    // between the inner and outer shared-header edges. For any unordered pair
+    // sharing a header with no direct exit-order edge, infer (inner, outer)
+    // when one edge never executes non-taken while the other does, or when
+    // neither executes non-taken (e.g. a wave cut off before loop exit) and
+    // one back-edge is taken strictly more often than the other.
+    for (const auto& [_, edges] : edges_by_header) {
+      if (edges.size() < 2) continue;
+      for (size_t a = 0; a < edges.size(); ++a) {
+        for (size_t b = a + 1; b < edges.size(); ++b) {
+          const BackEdge& ea = edges[a];
+          const BackEdge& eb = edges[b];
+          if (is_exits_into(ea, eb) || is_exits_into(eb, ea)) continue;
+          const uint64_t nta = non_taken_counts.lookup(ea);
+          const uint64_t ntb = non_taken_counts.lookup(eb);
+          if (nta == 0 && ntb > 0) {
+            exits_into.emplace_back(ea, eb);
+          } else if (ntb == 0 && nta > 0) {
+            exits_into.emplace_back(eb, ea);
+          } else if (nta == 0 && ntb == 0) {
+            const uint64_t ta = taken_counts.lookup(ea);
+            const uint64_t tb = taken_counts.lookup(eb);
+            if (ta > tb)
+              exits_into.emplace_back(ea, eb);
+            else if (tb > ta)
+              exits_into.emplace_back(eb, ea);
           }
         }
       }

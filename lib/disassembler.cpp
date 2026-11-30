@@ -467,10 +467,10 @@ llvm::Expected<size_t> ObjectFileInfo::try_copy_text_at(
 llvm::Expected<std::vector<uint64_t>> ObjectFileInfo::try_inst_vaddrs(
     uint64_t first, uint64_t last) const {
   std::vector<uint64_t> vaddrs;
+  if (first > last) return vaddrs;
   Section* sec = find_section(first);
   if (!sec || !sec->contains(last)) return vaddrs;
   if (auto err = ensure_section_decoded(*sec)) return std::move(err);
-  if (first > last) return vaddrs;
   // `last` lies inside `sec`, so the walk cannot run off its end.
   for (uint64_t vaddr = first; vaddr <= last;) {
     auto slot = slot_at(vaddr);

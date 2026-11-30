@@ -2014,5 +2014,141 @@ TEST_F(LoadIssueStallTest,
   EXPECT_NE(serial.out.find("\"se_id\":2"), std::string::npos) << serial.out;
 }
 
+TEST_F(LoadIssueStallTest,
+       AdjacentBrokenTextSectionLookaheadSucceedsLazilyAndFailsEagerlyOrExec) {
+  constexpr uint64_t kEndpgmAddr = 0x1000;
+  constexpr uint64_t kAdjacentBrokenAddr = 0x1004;
+  add_code_object("run", 1, "gfx942_adjacent_truncated_inst");
+  const std::string co_path =
+      (root_ / "run_gfx942_code_object_id_1.out").string();
+  const std::string trace_path = add_trace("run", 0, 1, "lookahead");
+
+  const std::string expected_decode_err =
+      co_path +
+      ": section .text[1] at vaddr 0x1004 offset 0x4: truncated instruction "
+      "(decoded 8 bytes, remaining 4)";
+
+  // Speculative lookahead from s_endpgm (0x1000) into adjacent broken .text[1]
+  // (0x1004) succeeds lazily across all five report modes when every wave
+  // instruction is attributed (including mixed completed + cutoff waves).
+  for (ReportKind kind :
+       {ReportKind::StaticInst, ReportKind::DynamicInst,
+        ReportKind::LoopSummary, ReportKind::LoopDetail, ReportKind::None}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    ReportConfig cfg;
+    cfg.report = kind;
+    cfg.aggregate = AggregateScope::All;
+    cfg.format = ReportFormat::Json;
+
+    WaveAnalysisOptions opts;
+    opts.detect_loops =
+        (kind == ReportKind::LoopSummary || kind == ReportKind::LoopDetail);
+    opts.aggregate = AggregateScope::All;
+    if (kind == ReportKind::StaticInst)
+      opts.inst_profile = InstProfileKind::Static;
+    else if (kind == ReportKind::DynamicInst)
+      opts.inst_profile = InstProfileKind::Dynamic;
+
+    CliRunOptions run_opts;
+    run_opts.jobs = 1;
+    run_opts.decode_all_insts = false;
+    run_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
+                            rocprof_trace_decoder_trace_callback_t trace_cb,
+                            rocprof_trace_decoder_isa_callback_t isa_cb,
+                            void* userdata) {
+      EXPECT_EQ(query_isa(isa_cb, userdata, {kEndpgmAddr, 1}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      EXPECT_EQ(query_isa(isa_cb, userdata, {kAdjacentBrokenAddr, 1}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+      WaveBuilder wb;
+      wb.inst(kEndpgmAddr, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+
+    auto res = invoke(cfg, opts, run_opts);
+    EXPECT_EQ(res.exit_code, 0) << res.err;
+    EXPECT_NE(res.err.find("[summary] 1 trace(s), 1 waves, 1 instructions"),
+              std::string::npos)
+        << res.err;
+    EXPECT_EQ(res.err.find("error:"), std::string::npos) << res.err;
+    if (kind == ReportKind::None)
+      EXPECT_TRUE(res.out.empty());
+    else if (kind == ReportKind::StaticInst || kind == ReportKind::DynamicInst)
+      EXPECT_NE(res.out.find("s_endpgm"), std::string::npos) << res.out;
+  }
+
+  // With --decode_all_insts, the broken adjacent section still fails the trace.
+  {
+    CliRunOptions eager_opts;
+    eager_opts.jobs = 1;
+    eager_opts.decode_all_insts = true;
+    eager_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
+                              rocprof_trace_decoder_trace_callback_t trace_cb,
+                              rocprof_trace_decoder_isa_callback_t isa_cb,
+                              void* userdata) {
+      EXPECT_EQ(query_isa(isa_cb, userdata, {kEndpgmAddr, 1}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      EXPECT_EQ(query_isa(isa_cb, userdata, {kAdjacentBrokenAddr, 1}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+      WaveBuilder wb;
+      wb.inst(kEndpgmAddr, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+    auto res = invoke(static_json_config(), static_inst_options(), eager_opts);
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_NE(
+        res.err.find("error: " + trace_path +
+                     ": code object decode failed: " + expected_decode_err),
+        std::string::npos)
+        << res.err;
+  }
+
+  // When execution actually falls through into broken .text[1] (leaving an
+  // unattributed record after 0x1000), lazy decoding fails across report modes.
+  for (ReportKind kind :
+       {ReportKind::StaticInst, ReportKind::LoopSummary, ReportKind::None}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    ReportConfig cfg;
+    cfg.report = kind;
+    cfg.aggregate = AggregateScope::All;
+    cfg.format = ReportFormat::Json;
+
+    WaveAnalysisOptions opts;
+    opts.detect_loops = (kind == ReportKind::LoopSummary);
+    opts.aggregate = AggregateScope::All;
+    if (kind == ReportKind::StaticInst)
+      opts.inst_profile = InstProfileKind::Static;
+
+    CliRunOptions exec_opts;
+    exec_opts.jobs = 1;
+    exec_opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
+                             rocprof_trace_decoder_trace_callback_t trace_cb,
+                             rocprof_trace_decoder_isa_callback_t isa_cb,
+                             void* userdata) {
+      EXPECT_EQ(query_isa(isa_cb, userdata, {kEndpgmAddr, 1}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      EXPECT_EQ(query_isa(isa_cb, userdata, {kAdjacentBrokenAddr, 1}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+      WaveBuilder wb;
+      wb.inst(kEndpgmAddr, kImmed).null_pc();
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+    auto res = invoke(cfg, opts, exec_opts);
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_NE(
+        res.err.find("error: " + trace_path +
+                     ": code object decode failed: " + expected_decode_err),
+        std::string::npos)
+        << res.err;
+    EXPECT_EQ(res.err.find("contained no loop"), std::string::npos) << res.err;
+  }
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool

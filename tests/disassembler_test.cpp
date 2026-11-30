@@ -608,6 +608,12 @@ TEST(DisassemblerTest, AlignedTruncatedInstructionFailsLazilyAndRepeatably) {
   EXPECT_EQ(must(obj->try_inst_vaddrs(0x1000, 0x1000)),
             (std::vector<uint64_t>{0x1000}));
 
+  // An empty inverted range (first > last) inside un-decoded broken .text[1]
+  // returns empty without decoding .text[1] (preserving legacy inst_vaddrs).
+  EXPECT_EQ(must(obj->try_inst_vaddrs(0x2004, 0x2000)),
+            (std::vector<uint64_t>{}));
+  EXPECT_EQ(obj->inst_vaddrs(0x2004, 0x2000), (std::vector<uint64_t>{}));
+
   const std::string expected_err =
       trunc +
       ": section .text[1] at vaddr 0x2000 offset 0x4: truncated instruction "
@@ -641,8 +647,12 @@ TEST(DisassemblerTest, AlignedTruncatedInstructionFailsLazilyAndRepeatably) {
   ASSERT_TRUE(static_cast<bool>(all_err));
   EXPECT_EQ(llvm::toString(std::move(all_err)), expected_err);
 
-  // Valid .text[0] remains queryable after .text[1] failed.
+  // Valid .text[0] and empty inverted ranges remain queryable after .text[1]
+  // failed.
   EXPECT_EQ(must(obj->try_text_at(0x1000)), "s_endpgm");
+  EXPECT_EQ(must(obj->try_inst_vaddrs(0x2004, 0x2000)),
+            (std::vector<uint64_t>{}));
+  EXPECT_EQ(obj->inst_vaddrs(0x2004, 0x2000), (std::vector<uint64_t>{}));
 }
 
 TEST(DisassemblerTest,

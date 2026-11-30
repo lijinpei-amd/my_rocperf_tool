@@ -50,6 +50,10 @@ add_test_code_object(gfx942_truncated_inst gfx942
     --change-section-address .text=0x1000
     --change-section-address .text.trunc=0x2000
     --rename-section .text.trunc=.text)
+add_test_code_object(gfx942_adjacent_truncated_inst gfx942
+    --change-section-address .text=0x1000
+    --change-section-address .text.trunc=0x1004
+    --rename-section .text.trunc=.text)
 add_test_code_object(gfx942_truncated_literal gfx942
     --change-section-address .text=0x1000
     --change-section-address .text.trunc_lit=0x2000
