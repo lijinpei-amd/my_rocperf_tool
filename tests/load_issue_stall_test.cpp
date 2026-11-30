@@ -2958,6 +2958,115 @@ TEST_F(
             << bw.out;
       }
     }
+
+    // (b) Padding s_nop after s_endpgm must not trick barrier-wait lookahead
+    //     into excluding a recorded IMMED wait token (4 instructions, dur 7 /
+    //     stall 6 on s_barrier_wait, no unreachable 0x10 row).
+    auto padded_bw =
+        run_native("gfx1200_barwait_padded", 12, [](WaveDataInternal& w) {
+          w.exclude_barrier_wait = true;
+          w.bIsComplete = true;
+          w.begin_time = 0;
+          w.pc_infos = {{0, {0x00u, 1}}};
+          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+          w.instructions.emplace_back(5, WaveInstCategory::IMMED, 7, 6);
+          w.instructions.emplace_back(12, WaveInstCategory::IMMED, 2, 1);
+          w.instructions.emplace_back(14, WaveInstCategory::MSG, 3, 0);
+        });
+    EXPECT_EQ(padded_bw.exit_code, 0) << padded_bw.err;
+    EXPECT_NE(
+        padded_bw.err.find("[summary] 1 trace(s), 1 waves, 4 instructions"),
+        std::string::npos)
+        << padded_bw.err;
+    EXPECT_NE(padded_bw.out.find("\"addr\":\"0x4\",\"inst\":\"s_barrier_wait "
+                                 "0xffff\",\"n\":1,\"exec_waves\":1,"
+                                 "\"dur\":7,\"stall\":6"),
+              std::string::npos)
+        << padded_bw.out;
+    EXPECT_EQ(padded_bw.out.find("\"addr\":\"0x10\""), std::string::npos)
+        << padded_bw.out;
+
+    // (c) Consecutive excluded s_barrier_wait 0 (0x4) and s_barrier_wait 1
+    //     (0x8) before v_nop must retain both distinct PCs (5 instructions,
+    //     combined 13-cycle wait and 18-cycle wave).
+    auto dual_bw =
+        run_native("gfx1200_barwait_dual", 12, [](WaveDataInternal& w) {
+          w.exclude_barrier_wait = true;
+          w.bIsComplete = true;
+          w.begin_time = 0;
+          w.pc_infos = {{0, {0x00u, 1}}};
+          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+          w.instructions.emplace_back(18, WaveInstCategory::VALU, 1, 0);
+          w.instructions.emplace_back(19, WaveInstCategory::MSG, 3, 0);
+        });
+    EXPECT_EQ(dual_bw.exit_code, 0) << dual_bw.err;
+    EXPECT_NE(dual_bw.err.find("[summary] 1 trace(s), 1 waves, 5 instructions"),
+              std::string::npos)
+        << dual_bw.err;
+    EXPECT_NE(
+        dual_bw.out.find("\"addr\":\"0x4\",\"inst\":\"s_barrier_wait 0\""),
+        std::string::npos)
+        << dual_bw.out;
+    EXPECT_NE(
+        dual_bw.out.find("\"addr\":\"0x8\",\"inst\":\"s_barrier_wait 1\""),
+        std::string::npos)
+        << dual_bw.out;
+    EXPECT_NE(dual_bw.out.find("\"avg_dur\":18.00"), std::string::npos)
+        << dual_bw.out;
+
+    // (d) Two waves sharing one Stitcher with opposite barrier-wait emission
+    //     (first_sent=0 vs first_sent=1) must both decode 8 instructions and
+    //     20 combined wait cycles independently of wave order.
+    for (bool first_sent : {false, true}) {
+      SCOPED_TRACE(first_sent ? "first_sent_1" : "first_sent_0");
+      auto dir = root_ / ("native_barwait_two_waves_" +
+                          std::to_string(first_sent ? 1 : 0));
+      fs::remove_all(dir);
+      fs::create_directories(dir);
+      fs::copy_file(fixture_code_object_path("gfx1200_barwait"),
+                    dir / "run_gfx1200_code_object_id_1.out");
+      std::ofstream(dir / "run_1_shader_engine_0_1.att", std::ios::binary)
+          << "ok";
+      std::string out, err;
+      CliRunOptions opts;
+      opts.jobs = 1;
+      opts.stdout_sink = [&](std::string_view s) { out += s; };
+      opts.stderr_sink = [&](std::string_view s) { err += s; };
+      opts.flush_stdout = [] {};
+      opts.decode_fn = [first_sent](
+                           rocprof_trace_decoder_se_data_callback_t,
+                           rocprof_trace_decoder_trace_callback_t trace_cb,
+                           rocprof_trace_decoder_isa_callback_t isa_cb,
+                           void* userdata) {
+        return stitch_native_waves(
+            trace_cb, isa_cb, userdata, 12, [first_sent](Stitcher& stitcher) {
+              for (int idx = 0; idx < 2; ++idx) {
+                const bool sent = (idx == 0) ? first_sent : !first_sent;
+                WaveDataInternal w(0, 0, idx, 0, {0x04u, 1}, true);
+                w.bIsComplete = true;
+                w.begin_time = 0;
+                w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+                if (sent)
+                  w.instructions.emplace_back(5, WaveInstCategory::IMMED, 7, 6);
+                w.instructions.emplace_back(18, WaveInstCategory::VALU, 1, 0);
+                w.instructions.emplace_back(19, WaveInstCategory::MSG, 3, 0);
+                stitcher.stitch(w);
+              }
+            });
+      };
+      int rc = run_cli(dir.string(), static_json_config(),
+                       static_inst_options(), opts);
+      fs::remove_all(dir);
+      EXPECT_EQ(rc, 0) << err;
+      EXPECT_NE(err.find("[summary] 1 trace(s), 2 waves, 8 instructions"),
+                std::string::npos)
+          << err;
+      EXPECT_NE(out.find("\"addr\":\"0x8\",\"inst\":\"s_barrier_wait "
+                         "0xffff\",\"n\":2,\"exec_waves\":2,\"dur\":20,"
+                         "\"stall\":6"),
+                std::string::npos)
+          << out;
+    }
   }
 
   // 9. Gfx9 record swap must not swap across an explicitly anchored next record

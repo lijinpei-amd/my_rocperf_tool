@@ -390,13 +390,12 @@ inline bool is_skipped_category(InstCategory cat)
                         }
 
                         if (line && gfxip == 12 && wave.exclude_barrier_wait &&
-                            (line->cat == InstCategory::BARRIER_WAIT_EXCLUDED ||
-                             (!line->parsed && line->cat == InstCategory::IMMED &&
-                              line->line.find(\"s_barrier_wait\") == 0)))
+                            line->cat == InstCategory::IMMED &&
+                            line->line.find(\"s_barrier_wait\") == 0)
                         {
                             // Route an explicit PC landing on an excluded gfx12
                             // s_barrier_wait through the sequential barrier-wait
-                            // lookahead so the following token is not consumed.
+                            // lookahead so each wave decides omission independently.
                             inst.pc = pcinfo_t{0, 0};
                             next = std::move(line);
                             inst_index--;
@@ -529,10 +528,9 @@ inline bool is_skipped_category(InstCategory cat)
 
         if (is_trivial_match(inst.category, line->cat))")
   set(_new_3c "        if (wave.exclude_barrier_wait &&
-            (line->cat == InstCategory::BARRIER_WAIT_EXCLUDED ||
-             (!line->parsed && line->cat == InstCategory::IMMED && line->line.find(\"s_barrier_wait\") == 0)))
+            line->cat == InstCategory::IMMED && line->line.find(\"s_barrier_wait\") == 0)
         {
-            // If barrier wait was excluded, it can send an IMMED or send nothing. Look ahead to find which.
+            // If barrier wait was excluded, it can send an IMMED or send nothing. Look ahead per wave to find which.
             bool addEntry = true;
             if (inst.category == WaveInstCategory::IMMED)
             {
@@ -568,6 +566,11 @@ inline bool is_skipped_category(InstCategory cat)
                     addEntry = is_elaborate_match(inst2cat, line2cat);
                     if (!addEntry) break;
                     idx++;
+                    if (lookahead->line.find(\"s_endpgm\") == 0)
+                    {
+                        lookahead = nullptr;
+                        break;
+                    }
                     if (inst2cat != WaveInstCategory::IMMED && line2cat != InstCategory::VALU)
                     {
                         if (type != 0 && type != (int) line2cat) break;
@@ -593,14 +596,13 @@ inline bool is_skipped_category(InstCategory cat)
 
             if (addEntry)
             {
-                barrier_gap.push_back({inst_index, line->addr});
-                line->cat = InstCategory::BARRIER_WAIT_EXCLUDED;
+                if (!in_mismatch_scan || barrier_gap.empty() || barrier_gap.back().first != inst_index)
+                    barrier_gap.push_back({inst_index, line->addr});
                 continue;
             }
         }
 
-        if (is_trivial_match(inst.category, line->cat) ||
-            (line->cat == InstCategory::BARRIER_WAIT_EXCLUDED && inst.category == WaveInstCategory::IMMED))")
+        if (is_trivial_match(inst.category, line->cat))")
   _apply_unique_replace(_src "${_old_3c}" "${_new_3c}" "stitchWave-barrier-wait-lookahead")
 
   set(_old_3 "        else if (line->cat == InstCategory::BRANCH)
@@ -721,8 +723,11 @@ inline bool is_skipped_category(InstCategory cat)
   _apply_unique_replace(_src "${_old_5b}" "${_new_5b}" "stitchWave-validate-remaining-pcs")
 
   # Hunk 5c: Support excluded gfx12 s_barrier_wait at wave entry (index == 0)
-  # using wave.begin_time while preserving upstream's deduplication of repeated
-  # barrier entries at the same index (index <= prev_index).
+  # using wave.begin_time and preserve consecutive distinct-PC excluded waits
+  # at the same insertion index. Hardware omits individual tokens for the
+  # group and only the combined gap is observable; for count > 1, partition the
+  # observed gap deterministically across the group's distinct PCs so every
+  # wait PC is retained and durations sum to the exact measured gap.
   set(_old_5c "    size_t prev_index = 0;
     size_t timeline_index = 0;
     int64_t current_time = wave.begin_time;
@@ -739,31 +744,120 @@ inline bool is_skipped_category(InstCategory cat)
         Instruction inst{};
         inst.category = WaveInstCategory::IMMED;
         inst.pc = pc;
-        inst.time = previous.time + previous.duration;")
+        inst.time = previous.time + previous.duration;
+        if (current.time == inst.time && current.duration > 1)
+        {
+            current.time++;
+            current.duration--;
+        }
+        inst.duration = current.time - inst.time;
+        inst.stall = 0;
+
+        while (current_time <= inst.time && timeline_index < wave.timeline.size())
+        {
+            current_time += wave.timeline[timeline_index].duration;
+            wstates.push_back(wave.timeline[timeline_index]);
+            timeline_index++;
+        }
+
+        if (wave.timeline.size() && wstates.back().duration >= current_time - inst.time && current_time >= current.time)
+        {
+            wstates.back().duration -= current_time - inst.time;
+            int type = wstates.back().type;
+            wstates.push_back(att_wave_state_t{.type = WaveslotState::WS_WAIT, .duration = int(inst.duration)});
+            wstates.push_back(att_wave_state_t{.type = type, .duration = int(current_time - inst.time - inst.duration)}
+            );
+        }
+
+        insts.push_back(std::move(inst));
+        prev_index = index;
+    }")
   set(_new_5c "    size_t prev_index = 0;
     bool has_prev = false;
     size_t timeline_index = 0;
     int64_t current_time = wave.begin_time;
 
-    for (auto& [index, pc] : barriers)
+    for (size_t b = 0; b < barriers.size();)
     {
-        if (has_prev && index <= prev_index) continue;
+        const size_t index = barriers[b].first;
+        size_t b_end = b + 1;
+        while (b_end < barriers.size() && barriers[b_end].first == index) ++b_end;
+
+        if (has_prev && index <= prev_index)
+        {
+            b = b_end;
+            continue;
+        }
         has_prev = true;
+
+        std::vector<pcinfo_t> group_pcs;
+        for (size_t k = b; k < b_end; ++k)
+        {
+            const pcinfo_t pc = barriers[k].second;
+            bool dup = false;
+            for (const pcinfo_t& seen : group_pcs)
+            {
+                if (seen.code_object_id == pc.code_object_id && seen.address == pc.address)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) group_pcs.push_back(pc);
+        }
+        b = b_end;
+        if (group_pcs.empty()) continue;
 
         insts.insert(insts.end(), wave.instructions.begin() + prev_index, wave.instructions.begin() + index);
 
         auto prev_end = index ? wave.instructions.at(index - 1).time + wave.instructions.at(index - 1).duration : wave.begin_time;
         auto& current = wave.instructions.at(index);
 
-        Instruction inst{};
-        inst.category = WaveInstCategory::IMMED;
-        inst.pc = pc;
-        inst.time = prev_end;")
-  _apply_unique_replace(_src "${_old_5c}" "${_new_5c}" "insert-gfx12-barrier-wait-index0")
+        int64_t gap_start = prev_end;
+        if (current.time == gap_start && current.duration > 1)
+        {
+            current.time++;
+            current.duration--;
+        }
+        int64_t total_dur = current.time - gap_start;
 
-  set(_old_5d "        if (wave.timeline.size() && wstates.back().duration >= current_time - inst.time && current_time >= current.time)")
-  set(_new_5d "        if (wave.timeline.size() && !wstates.empty() && wstates.back().duration >= current_time - inst.time && current_time >= current.time)")
-  _apply_unique_replace(_src "${_old_5d}" "${_new_5d}" "insert-gfx12-barrier-wait-wstates")
+        while (current_time <= gap_start && timeline_index < wave.timeline.size())
+        {
+            current_time += wave.timeline[timeline_index].duration;
+            wstates.push_back(wave.timeline[timeline_index]);
+            timeline_index++;
+        }
+
+        if (wave.timeline.size() && !wstates.empty() && wstates.back().duration >= current_time - gap_start && current_time >= current.time)
+        {
+            wstates.back().duration -= current_time - gap_start;
+            int type = wstates.back().type;
+            wstates.push_back(att_wave_state_t{.type = WaveslotState::WS_WAIT, .duration = int(total_dur)});
+            wstates.push_back(att_wave_state_t{.type = type, .duration = int(current_time - gap_start - total_dur)}
+            );
+        }
+
+        const size_t n = group_pcs.size();
+        int64_t cursor = gap_start;
+        for (size_t g = 0; g < n; ++g)
+        {
+            int64_t seg_dur = 0;
+            if (total_dur > 0)
+                seg_dur = total_dur / static_cast<int64_t>(n) + (static_cast<int64_t>(g) < (total_dur % static_cast<int64_t>(n)) ? 1 : 0);
+            else if (g == 0)
+                seg_dur = total_dur;
+            Instruction inst{};
+            inst.category = WaveInstCategory::IMMED;
+            inst.pc = group_pcs[g];
+            inst.time = cursor;
+            inst.duration = static_cast<int32_t>(seg_dur);
+            inst.stall = 0;
+            cursor += seg_dur;
+            insts.push_back(std::move(inst));
+        }
+        prev_index = index;
+    }")
+  _apply_unique_replace(_src "${_old_5c}" "${_new_5c}" "insert-gfx12-barrier-wait-index0")
 
   # Hunk 6: Notify observer when Stitcher::stitch begins a wave.
   set(_old_6 "    auto stitch_rate = stitchWave(wave);")

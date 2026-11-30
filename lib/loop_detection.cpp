@@ -218,25 +218,24 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
     // Sub-pass B: track closing-branch exit order, post-exit PCs, and ordered
     // confirmed exit-pass discriminating PCs using the complete wave-wide
     // taken-pass graph. Leaving via an unseen out-of-range transition (or an
-    // unseen in-range PC entered from a branch or via IMMED such as s_endpgm)
+    // unseen in-range IMMED such as s_endpgm laid out before an outer latch)
     // moves the header out of active pass_states into dormant pending_exits
     // (doing zero work across intervening code or epilogues). A dormant header
-    // wakes back up only when execution rejoins a target PC reachable from its
+    // wakes back up when execution rejoins a target PC reachable from its
     // pre-detour origin `last_pc` in `taken_adj[header]` without crossing the
-    // header (preserving detours that skip instructions while preventing
-    // epilogue helper calls from reopening a completed pass). Otherwise
-    // pending_exits commits on header re-entry, a non-CONTEXT null gap, or wave
-    // end. Passes remaining active in pass_states at wave end are unfinished
-    // and never fabricate an exit.
+    // header (or advances forward into a taken in-range PC while `seen_exit` is
+    // empty), preventing epilogue helper calls from reopening a completed pass.
+    // Pending exits confirmed by header re-entry go into `reentry_exit_passes`
+    // (Tier 2a-strong), while wave-end exits go into `wave_end_exit_passes`
+    // (Tier 2a-weak); WAVE_NOT_FINISHED cutoffs and active `pass_states` at
+    // wave end never fabricate an exit.
     struct HeaderPassState {
       PcKey last_pc;
-      bool last_was_branch = false;
       uint32_t step = 0;
       llvm::SmallDenseMap<PcKey, uint32_t, 16> pcs;
     };
     struct PendingExit {
       PcKey last_pc;
-      bool last_was_branch = false;
       uint32_t step = 0;
       llvm::SmallDenseMap<PcKey, uint32_t, 16> pcs;
       llvm::SmallVector<BackEdge, 4> seen_exit;
@@ -284,27 +283,35 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
     llvm::DenseMap<HeaderKey, HeaderPassState> pass_states;
     llvm::DenseMap<HeaderKey, PendingExit> pending_exits;
     llvm::DenseMap<HeaderKey, llvm::SmallVector<ExitPassOrder, 2>>
-        confirmed_exit_passes;
+        reentry_exit_passes;
+    llvm::DenseMap<HeaderKey, llvm::SmallVector<ExitPassOrder, 2>>
+        wave_end_exit_passes;
     llvm::DenseMap<BackEdge, llvm::SmallDenseSet<PcKey, 16>> post_exit_pcs;
     llvm::SmallVector<HeaderKey, 4> to_retire;
     llvm::SmallDenseSet<HeaderKey, 4> just_woken;
-    auto flush_pending_exit = [&](const HeaderKey& header, PendingExit& pe) {
-      const auto d_it = discriminating_taken_pcs.find(header);
-      if (d_it == discriminating_taken_pcs.end() || d_it->second.empty())
-        return;
-      ExitPassOrder order;
-      for (const auto& [pc, step] : pe.pcs) {
-        if (d_it->second.count(pc) != 0) order.push_back({pc, step});
-      }
-      if (!order.empty())
-        confirmed_exit_passes[header].push_back(std::move(order));
-    };
+    auto flush_pending_exit =
+        [&](const HeaderKey& header, PendingExit& pe,
+            llvm::DenseMap<HeaderKey, llvm::SmallVector<ExitPassOrder, 2>>&
+                dst) {
+          const auto d_it = discriminating_taken_pcs.find(header);
+          if (d_it == discriminating_taken_pcs.end() || d_it->second.empty())
+            return;
+          ExitPassOrder order;
+          for (const auto& [pc, step] : pe.pcs) {
+            if (d_it->second.count(pc) != 0) order.push_back({pc, step});
+          }
+          if (!order.empty()) dst[header].push_back(std::move(order));
+        };
     for (size_t i = 0; i < wave.instructions_size; i++) {
       const auto& inst = wave.instructions_array[i];
       if (is_null_pc(inst)) {
         if (inst.category != ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT) {
-          for (auto& [header, pe] : pending_exits)
-            flush_pending_exit(header, pe);
+          // A WAVE_NOT_FINISHED sentinel (>= INST_LAST) marks an incomplete
+          // wave cutoff; never promote its pending detours to confirmed exits.
+          if (inst.category < ROCPROFILER_THREAD_TRACE_DECODER_INST_LAST) {
+            for (auto& [header, pe] : pending_exits)
+              flush_pending_exit(header, pe, wave_end_exit_passes);
+          }
           pending_exits.clear();
           seen_exit.clear();
           pass_states.clear();
@@ -312,9 +319,6 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
         continue;
       }
 
-      const bool is_branch_inst =
-          inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP ||
-          inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_NEXT;
       auto taken = back_edge_at(i);
       const size_t next_i = successor_index_after(i);
       const bool jump_unknown_target =
@@ -327,13 +331,12 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
       if (is_shared_hdr) {
         if (auto p_it = pending_exits.find(inst_key);
             p_it != pending_exits.end()) {
-          flush_pending_exit(inst_key, p_it->second);
+          flush_pending_exit(inst_key, p_it->second, reentry_exit_passes);
           pending_exits.erase(p_it);
         }
         seen_exit.erase(inst_key);
         auto& ps = pass_states[inst_key];
         ps.last_pc = inst_key;
-        ps.last_was_branch = is_branch_inst;
         ps.step = 1;
         ps.pcs.clear();
         ps.pcs[inst_key] = 1;
@@ -346,13 +349,18 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
           for (const HeaderKey& header : t_it->second) {
             auto p_it = pending_exits.find(header);
             if (p_it == pending_exits.end()) continue;
-            if (taken_reachable(header, p_it->second.last_pc, inst_key)) {
+            const bool forward_in_range_rejoin =
+                p_it->second.seen_exit.empty() &&
+                in_header_range(header, inst_key) &&
+                p_it->second.last_pc.first == header.first &&
+                inst_key.second > p_it->second.last_pc.second;
+            if (taken_reachable(header, p_it->second.last_pc, inst_key) ||
+                forward_in_range_rejoin) {
               auto& ps = pass_states[header];
               ps.pcs = std::move(p_it->second.pcs);
               ps.step = p_it->second.step;
               ps.pcs[inst_key] = ++ps.step;
               ps.last_pc = inst_key;
-              ps.last_was_branch = is_branch_inst;
               if (!p_it->second.seen_exit.empty()) {
                 auto& exited = seen_exit[header];
                 exited = std::move(p_it->second.seen_exit);
@@ -380,12 +388,10 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
              (!in_taken_pc ||
               !taken_reachable(header, ps.last_pc, inst_key))) ||
             (in_any_edge && !in_taken_pc &&
-             (ps.last_was_branch ||
-              inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED));
+             inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
         if (should_retire) {
           PendingExit& pe = pending_exits[header];
           pe.last_pc = ps.last_pc;
-          pe.last_was_branch = ps.last_was_branch;
           pe.step = ps.step;
           pe.pcs = std::move(ps.pcs);
           pe.seen_exit.clear();
@@ -398,7 +404,6 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
         }
         ps.pcs[inst_key] = ++ps.step;
         ps.last_pc = inst_key;
-        ps.last_was_branch = is_branch_inst;
         if (auto it = seen_exit.find(header); it != seen_exit.end()) {
           for (const auto& prev_edge : it->second)
             post_exit_pcs[prev_edge].insert(inst_key);
@@ -426,7 +431,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
       }
     }
 
-    for (auto& [header, pe] : pending_exits) flush_pending_exit(header, pe);
+    for (auto& [header, pe] : pending_exits)
+      flush_pending_exit(header, pe, wave_end_exit_passes);
 
     // For unordered pairs sharing a header where direct closing-branch exit
     // order (prev_edge -> edge.source_addr, closed transitively) observed
@@ -510,10 +516,16 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
         if (post_exit_pcs.count(edge) != 0) any_post_exit = true;
         if (non_taken_counts.lookup(edge) > 0) any_non_taken = true;
       }
-      const auto passes_it = confirmed_exit_passes.find(header);
-      const bool has_exit_passes = passes_it != confirmed_exit_passes.end() &&
-                                   !passes_it->second.empty();
-      if (!any_post_exit && !has_exit_passes && !any_non_taken) continue;
+      const auto reentry_it = reentry_exit_passes.find(header);
+      const bool has_reentry_passes = reentry_it != reentry_exit_passes.end() &&
+                                      !reentry_it->second.empty();
+      const auto wave_end_it = wave_end_exit_passes.find(header);
+      const bool has_wave_end_passes =
+          wave_end_it != wave_end_exit_passes.end() &&
+          !wave_end_it->second.empty();
+      if (!any_post_exit && !has_reentry_passes && !has_wave_end_passes &&
+          !any_non_taken)
+        continue;
 
       // Tier 1b: post-exit PCs after ea/eb non-taken into exclusive PC.
       if (any_post_exit) {
@@ -543,45 +555,51 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
         if (added_1b) close_transitively(edges);
       }
 
-      // Tier 2a: confirmed exit-pass last exclusive PC.
-      if (has_exit_passes) {
-        bool added_2a = false;
-        for (size_t a = 0; a < edges.size(); ++a) {
-          for (size_t b = a + 1; b < edges.size(); ++b) {
-            const BackEdge& ea = edges[a];
-            const BackEdge& eb = edges[b];
-            if (exits_into.count({ea, eb}) != 0 ||
-                exits_into.count({eb, ea}) != 0)
-              continue;
-            const auto it_a = taken_pass_pcs.find(ea);
-            const auto it_b = taken_pass_pcs.find(eb);
-            bool a_before_b = false;
-            bool b_before_a = false;
-            for (const auto& pass : passes_it->second) {
-              uint32_t last_a = 0;
-              uint32_t last_b = 0;
-              for (const auto& [pc, step] : pass) {
-                const bool in_a =
-                    it_a != taken_pass_pcs.end() && it_a->second.count(pc) != 0;
-                const bool in_b =
-                    it_b != taken_pass_pcs.end() && it_b->second.count(pc) != 0;
-                if (in_a && !in_b && step > last_a) last_a = step;
-                if (in_b && !in_a && step > last_b) last_b = step;
+      // Tier 2a: confirmed exit-pass last exclusive PC. Evaluate passes
+      // confirmed by an observed header re-entry ahead of wave-end pending
+      // exits so an incomplete cutoff on an unseen path cannot overturn
+      // nesting already established by an earlier completed invocation.
+      auto apply_exit_pass_tier =
+          [&](const llvm::SmallVector<ExitPassOrder, 2>& passes) {
+            bool added = false;
+            for (size_t a = 0; a < edges.size(); ++a) {
+              for (size_t b = a + 1; b < edges.size(); ++b) {
+                const BackEdge& ea = edges[a];
+                const BackEdge& eb = edges[b];
+                if (exits_into.count({ea, eb}) != 0 ||
+                    exits_into.count({eb, ea}) != 0)
+                  continue;
+                const auto it_a = taken_pass_pcs.find(ea);
+                const auto it_b = taken_pass_pcs.find(eb);
+                bool a_before_b = false;
+                bool b_before_a = false;
+                for (const auto& pass : passes) {
+                  uint32_t last_a = 0;
+                  uint32_t last_b = 0;
+                  for (const auto& [pc, step] : pass) {
+                    const bool in_a = it_a != taken_pass_pcs.end() &&
+                                      it_a->second.count(pc) != 0;
+                    const bool in_b = it_b != taken_pass_pcs.end() &&
+                                      it_b->second.count(pc) != 0;
+                    if (in_a && !in_b && step > last_a) last_a = step;
+                    if (in_b && !in_a && step > last_b) last_b = step;
+                  }
+                  if (last_b > last_a) a_before_b = true;
+                  if (last_a > last_b) b_before_a = true;
+                }
+                if (a_before_b && !b_before_a) {
+                  exits_into.insert({ea, eb});
+                  added = true;
+                } else if (b_before_a && !a_before_b) {
+                  exits_into.insert({eb, ea});
+                  added = true;
+                }
               }
-              if (last_b > last_a) a_before_b = true;
-              if (last_a > last_b) b_before_a = true;
             }
-            if (a_before_b && !b_before_a) {
-              exits_into.insert({ea, eb});
-              added_2a = true;
-            } else if (b_before_a && !a_before_b) {
-              exits_into.insert({eb, ea});
-              added_2a = true;
-            }
-          }
-        }
-        if (added_2a) close_transitively(edges);
-      }
+            if (added) close_transitively(edges);
+          };
+      if (has_reentry_passes) apply_exit_pass_tier(reentry_it->second);
+      if (has_wave_end_passes) apply_exit_pass_tier(wave_end_it->second);
 
       // Tier 2b: asymmetric closing-branch non-taken.
       if (any_non_taken) {
