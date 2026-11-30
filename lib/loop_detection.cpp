@@ -380,7 +380,12 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       return false;
     };
     using ExitPassOrder = llvm::SmallVector<std::pair<PcKey, uint32_t>, 4>;
-    llvm::DenseMap<HeaderKey, llvm::DenseMap<PcKey, llvm::DenseSet<PcKey>>>
+    struct OriginReachState {
+      llvm::SmallDenseSet<PcKey, 8> visited;
+      llvm::SmallVector<PcKey, 8> queue;
+      size_t head = 0;
+    };
+    llvm::DenseMap<HeaderKey, llvm::DenseMap<PcKey, OriginReachState>>
         reachable_from_cache;
     auto taken_reachable = [&](const HeaderKey& header, const PcKey& from_pc,
                                const PcKey& to_pc) -> bool {
@@ -393,24 +398,29 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       if (start_it == adj_h->second.end()) return false;
       auto& by_origin = reachable_from_cache[header];
       auto [r_it, inserted] = by_origin.try_emplace(from_pc);
+      auto& st = r_it->second;
       if (inserted) {
-        auto& reachable = r_it->second;
-        llvm::SmallVector<PcKey, 16> worklist;
         for (const PcKey& nxt : start_it->second) {
           ++g_last_reachability_visits;
-          if (reachable.insert(nxt).second) worklist.push_back(nxt);
-        }
-        while (!worklist.empty()) {
-          const PcKey cur = worklist.pop_back_val();
-          auto cur_it = adj_h->second.find(cur);
-          if (cur_it == adj_h->second.end()) continue;
-          for (const PcKey& nxt : cur_it->second) {
-            ++g_last_reachability_visits;
-            if (reachable.insert(nxt).second) worklist.push_back(nxt);
-          }
+          if (st.visited.insert(nxt).second) st.queue.push_back(nxt);
         }
       }
-      return r_it->second.count(to_pc) != 0;
+      if (st.visited.count(to_pc) != 0) return true;
+      while (st.head < st.queue.size()) {
+        const PcKey cur = st.queue[st.head++];
+        auto cur_it = adj_h->second.find(cur);
+        if (cur_it == adj_h->second.end()) continue;
+        bool found = false;
+        for (const PcKey& nxt : cur_it->second) {
+          ++g_last_reachability_visits;
+          if (st.visited.insert(nxt).second) {
+            st.queue.push_back(nxt);
+            if (nxt == to_pc) found = true;
+          }
+        }
+        if (found) return true;
+      }
+      return false;
     };
 
     llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 4>> seen_exit;
@@ -656,6 +666,10 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
           src_it != shared_edges_by_source.end()) {
         for (const auto& edge : src_it->second) {
           const HeaderKey header{edge.code_object_id, edge.target_addr};
+          if (pass_states.count(header) == 0) {
+            if (taken && *taken == edge) pending_exits.erase(header);
+            continue;
+          }
           auto& exited = seen_exit[header];
           for (const auto& prev_edge : exited) {
             if (!(prev_edge == edge)) exits_into.insert({prev_edge, edge});

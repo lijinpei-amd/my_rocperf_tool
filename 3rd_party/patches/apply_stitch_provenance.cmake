@@ -48,13 +48,17 @@ function(apply_rocprof_stitch_provenance orig_path out_path)
   set(_new_1 "#define MAX_FAILED_STTICHES 1000
 
 #include <algorithm>
+#include <unordered_set>
 #include \"stitch_provenance.h\"
 
 extern \"C\"
 {
 static thread_local my_rocperf_tool_stitch_provenance_observer_t
     g_my_rocperf_tool_stitch_observer{nullptr, nullptr, nullptr};
+static thread_local my_rocperf_tool_stitch_estimated_wait_observer_t
+    g_my_rocperf_tool_estimated_wait_observer{nullptr, nullptr};
 static thread_local uint64_t g_my_rocperf_tool_wait_lookahead_steps = 0;
+static thread_local uint64_t g_my_rocperf_tool_barrier_dedup_checks = 0;
 
 my_rocperf_tool_stitch_provenance_observer_t
 my_rocperf_tool_set_stitch_provenance_observer(
@@ -65,9 +69,23 @@ my_rocperf_tool_set_stitch_provenance_observer(
     return prev;
 }
 
+my_rocperf_tool_stitch_estimated_wait_observer_t
+my_rocperf_tool_set_stitch_estimated_wait_observer(
+    my_rocperf_tool_stitch_estimated_wait_observer_t observer)
+{
+    auto prev = g_my_rocperf_tool_estimated_wait_observer;
+    g_my_rocperf_tool_estimated_wait_observer = observer;
+    return prev;
+}
+
 uint64_t my_rocperf_tool_last_stitch_wait_lookahead_steps(void)
 {
     return g_my_rocperf_tool_wait_lookahead_steps;
+}
+
+uint64_t my_rocperf_tool_last_stitch_barrier_dedup_checks(void)
+{
+    return g_my_rocperf_tool_barrier_dedup_checks;
 }
 }
 
@@ -87,9 +105,33 @@ inline void notify_stitch_required_failure(pcinfo_t pc)
             pc, g_my_rocperf_tool_stitch_observer.userdata);
 }
 
+inline void notify_stitch_estimated_wait_split(const pcinfo_t* pcs, size_t count, int64_t total_cycles)
+{
+    if (g_my_rocperf_tool_estimated_wait_observer.on_estimated_split)
+        g_my_rocperf_tool_estimated_wait_observer.on_estimated_split(
+            pcs, count, total_cycles, g_my_rocperf_tool_estimated_wait_observer.userdata);
+}
+
 inline bool is_skipped_category(InstCategory cat)
 {
     return cat == InstCategory::DONT_KNOW || cat == InstCategory::SKIP;
+}
+
+inline bool is_opt_wait_line(const assemblyLinePtr& cur)
+{
+    return cur && cur->cat == InstCategory::IMMED && cur->line.find(\"s_barrier_wait\") == 0;
+}
+
+inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
+{
+    if (!cur) return false;
+    if (cur->cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP &&
+        !bValid(cur->to_line))
+        return true;
+    const auto& s = cur->line;
+    return s.find(\"s_setpc\") == 0 || s.find(\"s_set_pc\") == 0 ||
+           s.find(\"s_swappc\") == 0 || s.find(\"s_swap_pc\") == 0 ||
+           s.find(\"s_call\") == 0 || s.find(\"s_rfe\") == 0;
 }
 }  // namespace")
   _apply_unique_replace(_src "${_old_1}" "${_new_1}" "observer-registration")
@@ -194,6 +236,8 @@ inline bool is_skipped_category(InstCategory cat)
     assemblyLinePtr next = nullptr;
     std::optional<pcinfo_t> next_failed_pc;
     bool in_mismatch_scan = false;
+    std::optional<int> first_trap_index;
+    bool prev_was_indirect_transfer = false;
 
     barrier_list_t barrier_gap{};
     struct WaitLookKey
@@ -221,7 +265,9 @@ inline bool is_skipped_category(InstCategory cat)
     };
     // Wave-scoped memoization for gfx12 barrier-wait lookahead: 0=active, 1=false, 2=true.
     std::unordered_map<WaitLookKey, uint8_t, WaitLookKeyHash> wait_lookahead_memo;
+    std::unordered_map<WaitLookKey, uint8_t, WaitLookKeyHash> gfx9_align_memo;
     g_my_rocperf_tool_wait_lookahead_steps = 0;
+    g_my_rocperf_tool_barrier_dedup_checks = 0;
     struct ImmedChainInfo
     {
         assemblyLinePtr end_la;
@@ -294,8 +340,279 @@ inline bool is_skipped_category(InstCategory cat)
         return !has_any_explicit_pc(idx);
     };
 
-    auto pair_gfx9_barrier_second_token = [&](const Instruction& first, int next_idx, pcinfo_t barrier_pc) -> bool
+    auto gfx9_next_code = [&](const assemblyLinePtr& cur, bool taken_branch) -> assemblyLinePtr
     {
+        try
+        {
+            if (taken_branch) return pctranslator->jump(*cur);
+            auto nxt = pctranslator->getcode(cur->next);
+            if (nxt && nxt->addr.code_object_id == cur->addr.code_object_id &&
+                nxt->addr.address == cur->addr.address)
+                return nullptr;
+            return nxt;
+        }
+        catch (...)
+        {
+            return nullptr;
+        }
+    };
+
+    auto gfx9_anchor_matches = [&](pcinfo_t anchor, pcinfo_t la_addr) -> bool
+    {
+        if (anchor.code_object_id == la_addr.code_object_id &&
+            anchor.address == la_addr.address)
+            return true;
+        try
+        {
+            auto a = pctranslator->getcode(anchor);
+            while (a && is_skipped_category(a->cat)) a = gfx9_next_code(a, false);
+            return a && a->addr.code_object_id == la_addr.code_object_id &&
+                   a->addr.address == la_addr.address;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    };
+
+    auto gfx9_barrier_can_pair_raw = [&](size_t first_idx, pcinfo_t barrier_pc) -> bool
+    {
+        const size_t sec_idx = first_idx + 1;
+        if (sec_idx >= insts.size()) return false;
+        const Instruction& first_i = insts.at(first_idx);
+        const Instruction& second_i = insts.at(sec_idx);
+        if (first_i.category != WaveInstCategory::MSG || second_i.category != WaveInstCategory::IMMED)
+            return false;
+        if (second_i.time != first_i.time + static_cast<int64_t>(first_i.duration)) return false;
+        if (bValid(second_i.pc) &&
+            (second_i.pc.code_object_id != barrier_pc.code_object_id ||
+             second_i.pc.address != barrier_pc.address))
+            return false;
+        if (auto anchor = explicit_pc_at(static_cast<int>(sec_idx)))
+        {
+            if (anchor->code_object_id != barrier_pc.code_object_id ||
+                anchor->address != barrier_pc.address)
+                return false;
+        }
+        return true;
+    };
+
+    // Wave-scoped memoized iterative alignment check for gfx9 s_barrier
+    // pairing when the next instruction in .text is also IMMED / GFX9_BARRIER.
+    // Verifies through the next explicit PC anchor, s_endpgm, or wave end with
+    // no depth or category-diversity cutoff.
+    auto gfx9_aligns = [&](size_t start_idx, assemblyLinePtr start_la) -> bool
+    {
+        struct Gfx9Frame
+        {
+            WaitLookKey key;
+            bool has_alt = false;
+            size_t alt_idx = 0;
+            assemblyLinePtr alt_la = nullptr;
+            bool alt_check_anchor = false;
+        };
+        std::vector<Gfx9Frame> frames;
+        size_t idx = start_idx;
+        assemblyLinePtr la = std::move(start_la);
+        bool check_anchor = true;
+        bool result = false;
+        for (;;)
+        {
+            bool have_result = false;
+            while (idx < insts.size() && insts.at(idx).category == WaveInstCategory::TRAP)
+                idx++;
+            while (la && is_skipped_category(la->cat)) la = gfx9_next_code(la, false);
+            if (idx >= insts.size() || insts.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
+            {
+                result = true;
+                have_result = true;
+            }
+            else if (!la)
+            {
+                result = false;
+                have_result = true;
+            }
+
+            if (!have_result)
+            {
+                WaitLookKey key{idx, la->addr.code_object_id, la->addr.address, check_anchor};
+                auto [it, inserted] = gfx9_align_memo.emplace(key, uint8_t{0});
+                if (!inserted)
+                {
+                    result = (it->second == 2);
+                    have_result = true;
+                }
+                else if (check_anchor && has_any_explicit_pc(static_cast<int>(idx)))
+                {
+                    if (auto anchor = explicit_pc_at(static_cast<int>(idx)))
+                        result = gfx9_anchor_matches(*anchor, la->addr);
+                    else
+                        result = true;
+                    it->second = result ? 2 : 1;
+                    have_result = true;
+                }
+                else
+                {
+                    const auto inst2cat = insts.at(idx).category;
+                    const auto line2cat = la->cat;
+                    if (line2cat == InstCategory::GFX9_BARRIER)
+                    {
+                        if (inst2cat == WaveInstCategory::MSG)
+                        {
+                            auto next_la = gfx9_next_code(la, false);
+                            Gfx9Frame frame{key};
+                            if (gfx9_barrier_can_pair_raw(idx, la->addr))
+                            {
+                                frame.has_alt = true;
+                                frame.alt_idx = idx + 1;
+                                frame.alt_la = next_la;
+                                frame.alt_check_anchor = true;
+                                frames.push_back(std::move(frame));
+                                idx = idx + 2;
+                                la = std::move(next_la);
+                                check_anchor = true;
+                                continue;
+                            }
+                            frames.push_back(std::move(frame));
+                            idx = idx + 1;
+                            la = std::move(next_la);
+                            check_anchor = true;
+                            continue;
+                        }
+                        if (inst2cat == WaveInstCategory::IMMED)
+                        {
+                            auto next_la = gfx9_next_code(la, false);
+                            frames.push_back(Gfx9Frame{key});
+                            idx = idx + 1;
+                            la = std::move(next_la);
+                            check_anchor = true;
+                            continue;
+                        }
+                        it->second = 1;
+                        result = false;
+                        have_result = true;
+                    }
+                    else if (is_trivial_match(inst2cat, line2cat) ||
+                             (line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP) ||
+                             (line2cat == InstCategory::MFMA_SCALE && inst2cat == WaveInstCategory::VALU))
+                    {
+                        size_t next_idx = idx + 1;
+                        if (la->line.find(\"s_endpgm\") == 0)
+                        {
+                            while (next_idx < insts.size() &&
+                                   insts.at(next_idx).category == WaveInstCategory::TRAP)
+                                next_idx++;
+                            result = next_idx >= insts.size() ||
+                                     insts.at(next_idx).category == WaveInstCategory::WAVE_NOT_FINISHED;
+                            it->second = result ? 2 : 1;
+                            have_result = true;
+                        }
+                        else
+                        {
+                            bool followed_indirect = false;
+                            if (is_indirect_transfer_line(la, inst2cat))
+                            {
+                                size_t target_idx = next_idx;
+                                while (target_idx < insts.size() &&
+                                       insts.at(target_idx).category == WaveInstCategory::TRAP)
+                                    target_idx++;
+                                if (target_idx >= insts.size() ||
+                                    insts.at(target_idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
+                                {
+                                    it->second = 2;
+                                    result = true;
+                                    have_result = true;
+                                    followed_indirect = true;
+                                }
+                                else if (has_any_explicit_pc(static_cast<int>(target_idx)))
+                                {
+                                    followed_indirect = true;
+                                    if (auto target = explicit_pc_at(static_cast<int>(target_idx)))
+                                    {
+                                        assemblyLinePtr target_la = nullptr;
+                                        try
+                                        {
+                                            target_la = pctranslator->getcode(*target);
+                                        }
+                                        catch (...)
+                                        {
+                                            target_la = nullptr;
+                                        }
+                                        if (!target_la)
+                                        {
+                                            it->second = 2;
+                                            result = true;
+                                            have_result = true;
+                                        }
+                                        else
+                                        {
+                                            frames.push_back(Gfx9Frame{key});
+                                            idx = target_idx;
+                                            la = std::move(target_la);
+                                            check_anchor = false;
+                                            continue;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        it->second = 2;
+                                        result = true;
+                                        have_result = true;
+                                    }
+                                }
+                            }
+                            if (!followed_indirect)
+                            {
+                                auto next_la = gfx9_next_code(
+                                    la, line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP);
+                                frames.push_back(Gfx9Frame{key});
+                                idx = next_idx;
+                                la = std::move(next_la);
+                                check_anchor = true;
+                                continue;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        it->second = 1;
+                        result = false;
+                        have_result = true;
+                    }
+                }
+            }
+
+            while (!frames.empty())
+            {
+                Gfx9Frame& top = frames.back();
+                if (result)
+                {
+                    gfx9_align_memo[top.key] = 2;
+                    frames.pop_back();
+                }
+                else if (top.has_alt)
+                {
+                    top.has_alt = false;
+                    idx = top.alt_idx;
+                    la = std::move(top.alt_la);
+                    check_anchor = top.alt_check_anchor;
+                    have_result = false;
+                    break;
+                }
+                else
+                {
+                    gfx9_align_memo[top.key] = 1;
+                    frames.pop_back();
+                }
+            }
+            if (have_result) break;
+        }
+        return result;
+    };
+
+    auto pair_gfx9_barrier_second_token = [&](const Instruction& first, int next_idx, const assemblyLine& barrier_line) -> bool
+    {
+        const pcinfo_t barrier_pc = barrier_line.addr;
         if (first.category != WaveInstCategory::MSG) return false;
         if (next_idx >= static_cast<int>(insts.size())) return false;
         const Instruction& second = insts.at(next_idx);
@@ -311,6 +628,28 @@ inline bool is_skipped_category(InstCategory cat)
             if (wave.pc_infos.at(k).first == next_idx &&
                 (wave.pc_infos.at(k).second.code_object_id != barrier_pc.code_object_id ||
                  wave.pc_infos.at(k).second.address != barrier_pc.address))
+                return false;
+        }
+        assemblyLinePtr after_barrier = nullptr;
+        try
+        {
+            if (bValid(barrier_line.next))
+            {
+                after_barrier = pctranslator->getcode(barrier_line.next);
+                while (after_barrier && is_skipped_category(after_barrier->cat))
+                    after_barrier = gfx9_next_code(after_barrier, false);
+            }
+        }
+        catch (...)
+        {
+            after_barrier = nullptr;
+        }
+        if (after_barrier &&
+            (after_barrier->cat == InstCategory::IMMED ||
+             after_barrier->cat == InstCategory::GFX9_BARRIER))
+        {
+            const bool paired_ok = gfx9_aligns(static_cast<size_t>(next_idx + 1), after_barrier);
+            if (!paired_ok && gfx9_aligns(static_cast<size_t>(next_idx), after_barrier))
                 return false;
         }
         insts.at(next_idx).pc = barrier_pc;
@@ -337,6 +676,8 @@ inline bool is_skipped_category(InstCategory cat)
         next_failed_pc.reset();
         num_failed_stitches = 0;
         in_mismatch_scan = false;
+        first_trap_index.reset();
+        prev_was_indirect_transfer = false;
         return true;
     };
 
@@ -383,6 +724,8 @@ inline bool is_skipped_category(InstCategory cat)
                     next = nullptr;
                     next_failed_pc.reset();
                     in_mismatch_scan = false;
+                    first_trap_index.reset();
+                    prev_was_indirect_transfer = false;
                     if (pc_info_index + 1 < wave.pc_infos.size())
                     {
                         auto next_inst = wave.pc_infos.at(pc_info_index + 1).first;
@@ -411,6 +754,8 @@ inline bool is_skipped_category(InstCategory cat)
                     next = nullptr;
                     next_failed_pc.reset();
                     in_mismatch_scan = false;
+                    first_trap_index.reset();
+                    prev_was_indirect_transfer = false;
                     notify_stitch_required_failure(pc);
                     if (pc_info_index + 1 < wave.pc_infos.size())
                     {
@@ -440,6 +785,7 @@ inline bool is_skipped_category(InstCategory cat)
 
         if (inst.category == WaveInstCategory::TRAP)
         {
+            if (!first_trap_index) first_trap_index = inst_index;
             inst_index++;
             continue;
         }
@@ -449,6 +795,14 @@ inline bool is_skipped_category(InstCategory cat)
         else if (bValid(inst.pc) || inst_index == 0)
 #endif
         {
+            const int cur_inst_index = inst_index;
+            const assemblyLinePtr prev_next = std::move(next);
+            const bool can_reconstruct_waits =
+                gfxip == 12 && wave.exclude_barrier_wait && prev_next &&
+                !prev_was_indirect_transfer && !in_mismatch_scan;
+            const std::optional<int> trap_before = first_trap_index;
+            first_trap_index.reset();
+            prev_was_indirect_transfer = false;
             inst_index++;
             next = nullptr;
             next_failed_pc.reset();
@@ -472,9 +826,38 @@ inline bool is_skipped_category(InstCategory cat)
                             }
                         }
 
+                        if (can_reconstruct_waits && line)
+                        {
+                            std::vector<pcinfo_t> skipped_waits;
+                            std::unordered_set<pcinfo_t> seen_walk;
+                            assemblyLinePtr cur = prev_next;
+                            bool reached_target = false;
+                            while (cur)
+                            {
+                                while (cur && is_skipped_category(cur->cat))
+                                    cur = gfx9_next_code(cur, false);
+                                if (!cur) break;
+                                if (cur->addr.code_object_id == line->addr.code_object_id &&
+                                    cur->addr.address == line->addr.address)
+                                {
+                                    reached_target = true;
+                                    break;
+                                }
+                                if (!is_opt_wait_line(cur) || !seen_walk.insert(cur->addr).second)
+                                    break;
+                                skipped_waits.push_back(cur->addr);
+                                cur = gfx9_next_code(cur, false);
+                            }
+                            if (reached_target && !skipped_waits.empty())
+                            {
+                                const int insert_idx = trap_before ? *trap_before : cur_inst_index;
+                                for (const pcinfo_t& wpc : skipped_waits)
+                                    barrier_gap.push_back({insert_idx, wpc});
+                            }
+                        }
+
                         if (line && gfxip == 12 && wave.exclude_barrier_wait &&
-                            line->cat == InstCategory::IMMED &&
-                            line->line.find(\"s_barrier_wait\") == 0)
+                            is_opt_wait_line(line))
                         {
                             // Route an explicit PC landing on an excluded gfx12
                             // s_barrier_wait through the sequential barrier-wait
@@ -487,10 +870,12 @@ inline bool is_skipped_category(InstCategory cat)
 
                         // Edge case: First instruction is s_barrier
                         if (gfxip == 9 && line->cat == InstCategory::GFX9_BARRIER &&
-                            pair_gfx9_barrier_second_token(inst, inst_index, inst.pc))
+                            pair_gfx9_barrier_second_token(inst, inst_index, *line))
                         {
                             inst_index++;
                         }
+
+                        prev_was_indirect_transfer = is_indirect_transfer_line(line, inst.category);
 
                         if (line->cat == InstCategory::BRANCH && inst.category == WaveInstCategory::JUMP)
                         {
@@ -1223,7 +1608,7 @@ inline bool is_skipped_category(InstCategory cat)
             // GFX9 Barriers can emit 2 tokens: MSG for entry and IMMED for exit.
             if (inst.category == WaveInstCategory::MSG)
             {
-                if (pair_gfx9_barrier_second_token(inst, inst_index + 1, line->addr))
+                if (pair_gfx9_barrier_second_token(inst, inst_index + 1, *line))
                     inst_index++;
             }
             else
@@ -1270,6 +1655,8 @@ inline bool is_skipped_category(InstCategory cat)
             inst_index++;
             num_failed_stitches = 0;
             in_mismatch_scan = false;
+            first_trap_index.reset();
+            prev_was_indirect_transfer = is_indirect_transfer_line(line, inst.category);
             line->parsed = true;
         }
         else
@@ -1361,19 +1748,18 @@ inline bool is_skipped_category(InstCategory cat)
         has_prev = true;
 
         std::vector<pcinfo_t> group_pcs;
+        std::unordered_set<pcinfo_t> seen_pcs;
+        const size_t group_span = b_end - b;
+        if (group_span > 1)
+        {
+            group_pcs.reserve(group_span);
+            seen_pcs.reserve(group_span);
+        }
         for (size_t k = b; k < b_end; ++k)
         {
             const pcinfo_t pc = barriers[k].second;
-            bool dup = false;
-            for (const pcinfo_t& seen : group_pcs)
-            {
-                if (seen.code_object_id == pc.code_object_id && seen.address == pc.address)
-                {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) group_pcs.push_back(pc);
+            ++g_my_rocperf_tool_barrier_dedup_checks;
+            if (group_span == 1 || seen_pcs.insert(pc).second) group_pcs.push_back(pc);
         }
         b = b_end;
         if (group_pcs.empty()) continue;
@@ -1404,6 +1790,8 @@ inline bool is_skipped_category(InstCategory cat)
         }
 
         const size_t n = group_pcs.size();
+        if (n > 1 && total_dur > 0)
+            notify_stitch_estimated_wait_split(group_pcs.data(), n, total_dur);
         int64_t cursor = gap_start;
         for (size_t g = 0; g < n; ++g)
         {

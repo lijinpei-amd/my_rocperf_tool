@@ -2510,6 +2510,113 @@ TEST(DetectLoopsTest, DormantHeaderReusedHelperCachesReachabilityPerOrigin) {
   }
 }
 
+// An epilogue loop that revisits both closing branches (0x14, 0x20) without
+// re-entering their shared header (0x0c) must not pollute exits_into or double
+// the outer loop's iteration count (must remain 4 inner / 2 outer).
+TEST(DetectLoopsTest,
+     EpilogueRevisitingSharedHeaderClosingBranchesDoesNotDoubleOuterCount) {
+  constexpr uint64_t kHeader = 0x0c;
+  constexpr uint64_t kInnerLatch = 0x14;
+  constexpr uint64_t kOuterLatch = 0x20;
+  constexpr BackEdge kInner{kCodeObject, kInnerLatch, kHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterLatch, kHeader};
+
+  for (int epilogue_trips : {0, 1, 2}) {
+    SCOPED_TRACE(epilogue_trips);
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+      inst.duration = kDuration;
+    };
+    add(0x00, kSalu);
+    add(0x04, kSalu);
+    add(0x08, kSalu);
+    for (int o = 0; o < 2; ++o) {
+      for (int i = 0; i < 2; ++i) {
+        add(0x0c, kSalu);
+        add(0x10, kSalu);
+        add(kInnerLatch, i == 0 ? kJump : kNext);
+      }
+      add(0x18, kSalu);
+      add(0x1c, kSalu);
+      add(kOuterLatch, o == 0 ? kJump : kNext);
+    }
+    for (int l = 0; l <= epilogue_trips; ++l) {
+      add(0x24, kSalu);
+      add(0x28, kSalu);
+      add(0x2c, l < epilogue_trips ? kJump : kNext);
+      if (l < epilogue_trips) {
+        add(kInnerLatch, kNext);
+        add(0x18, kSalu);
+        add(0x1c, kSalu);
+        add(kOuterLatch, kNext);
+      }
+    }
+    add(0x30, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    const DetectedLoop* inner = nullptr;
+    const DetectedLoop* outer = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner = &loop;
+      if (loop.back_edge == kOuter) outer = &loop;
+    }
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(outer, nullptr);
+    EXPECT_EQ(inner->stats.iteration_count, 4u);
+    EXPECT_EQ(outer->stats.iteration_count, 2u);
+    EXPECT_EQ(outer->stats.total_duration,
+              static_cast<uint64_t>(72 + 16 * epilogue_trips));
+  }
+}
+
+// Successive exit-pass branches skipping one instruction each from distinct
+// origins must use incremental resumable BFS (O(N) visits) rather than eager
+// full-suffix caching (O(N^2) visits and memory).
+TEST(DetectLoopsTest, DistinctOriginReachabilityQueriesStayLinear) {
+  for (uint64_t n : {256u, 512u, 1024u}) {
+    SCOPED_TRACE(n);
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    insts.reserve(5u * n + 9u);
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    for (unsigned p = 0; p < 3; ++p) {
+      rec(0, kSalu);
+      for (uint64_t i = 0; i < n; ++i) {
+        rec(4u + i * 8u, p == 2 ? kJump : kNext);
+        if (p != 2) rec(8u + i * 8u, kSalu);
+      }
+      rec(4u + 8u * n, p == 0 ? kJump : kNext);
+      if (p > 0) rec(8u + 8u * n, p == 1 ? kJump : kNext);
+    }
+    rec(12u + 8u * n, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    EXPECT_EQ(info.loops.size(), 2u);
+    // Incremental FIFO BFS finds each 2-hop skipped target in 2 visits (~2*n
+    // total) instead of O(n^2) (~1,050,624 visits at n=1024).
+    EXPECT_LE(detail::last_detect_loops_reachability_visits(), 8u * n + 64u);
+  }
+}
+
 // Placing an outer exit guard past both closing branches (0x138 > 0x12c) and
 // reaching it on the final pass from a different conditional branch (0x124 ->
 // 0x138, or via cold trampoline 0x124 -> 0x130 -> 0x138) must retain the exit

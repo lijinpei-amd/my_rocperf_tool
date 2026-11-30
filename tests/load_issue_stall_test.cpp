@@ -3463,6 +3463,154 @@ TEST_F(
         }
       }
     }
+
+    // (n) CWSR context save/restore after two omitted gfx12 s_barrier_wait
+    //     instructions (0x4, 0x8) must reconstruct both waits before the TRAP
+    //     record (excluding [20, 37) trap residency so waits share the 17-cycle
+    //     pre-trap gap vs 37 cycles uninterrupted) and emit an estimated-split
+    //     warning naming 0x4, 0x8, and the shared gap.
+    for (bool cwsr : {false, true}) {
+      SCOPED_TRACE(cwsr ? "cwsr-restore" : "uninterrupted");
+      auto res =
+          run_native("gfx1200_barwait_dual", 12, [&](WaveDataInternal& w) {
+            w.exclude_barrier_wait = true;
+            w.bIsComplete = true;
+            w.begin_time = 0;
+            w.pc_infos = {{0, {0x00u, 1}}};
+            w.instructions.emplace_back(2, WaveInstCategory::IMMED, 1, 0);
+            if (cwsr) {
+              w.instructions.emplace_back(20, WaveInstCategory::TRAP, 17, 0);
+              w.pc_infos.push_back({2, {0x0cu, 1}});
+            }
+            w.instructions.emplace_back(40, WaveInstCategory::VALU, 1, 0);
+            w.instructions.emplace_back(41, WaveInstCategory::MSG, 7, 0);
+          });
+      EXPECT_EQ(res.exit_code, 0) << res.err;
+      EXPECT_EQ(res.err.find("Stitch Incomplete"), std::string::npos)
+          << res.err;
+      EXPECT_NE(res.err.find("[summary] 1 trace(s), 1 waves, 5 instructions"),
+                std::string::npos)
+          << res.err;
+      EXPECT_NE(res.err.find("estimated"), std::string::npos) << res.err;
+      EXPECT_NE(res.err.find("0x4"), std::string::npos) << res.err;
+      EXPECT_NE(res.err.find("0x8"), std::string::npos) << res.err;
+      EXPECT_NE(res.err.find(cwsr ? "17" : "37"), std::string::npos) << res.err;
+      EXPECT_NE(
+          res.out.find(cwsr ? "\"addr\":\"0x4\",\"inst\":\"s_barrier_wait "
+                              "0\",\"n\":1,\"exec_waves\":1,\"dur\":9,"
+                              "\"stall\":0"
+                            : "\"addr\":\"0x4\",\"inst\":\"s_barrier_wait "
+                              "0\",\"n\":1,\"exec_waves\":1,\"dur\":19,"
+                              "\"stall\":0"),
+          std::string::npos)
+          << res.out;
+      EXPECT_NE(
+          res.out.find(cwsr ? "\"addr\":\"0x8\",\"inst\":\"s_barrier_wait "
+                              "1\",\"n\":1,\"exec_waves\":1,\"dur\":8,"
+                              "\"stall\":0"
+                            : "\"addr\":\"0x8\",\"inst\":\"s_barrier_wait "
+                              "1\",\"n\":1,\"exec_waves\":1,\"dur\":18,"
+                              "\"stall\":0"),
+          std::string::npos)
+          << res.out;
+    }
+
+    // (o) Consecutive omitted waits at a single insertion index (VALU next, so
+    //     lookahead steps == 0) must deduplicate in O(K) hash-set checks
+    //     rather than O(K^2) linear scans.
+    {
+      struct OmittedChainSvc : ICodeServicer {
+        std::vector<std::string> code;
+        assemblyLine GetInstruction(pcinfo_t pc, int gfx) override {
+          assemblyLine r;
+          r.addr = pc;
+          r.line = code.at(pc.address / 4);
+          r.cat = Trie::inst_type(r.line, gfx);
+          r.next = {pc.address + 4, pc.code_object_id};
+          return r;
+        }
+      };
+      constexpr int kWaits = 1024;
+      auto svc = std::make_shared<OmittedChainSvc>();
+      svc->code.push_back("s_nop 0");
+      for (int k = 0; k < kWaits; ++k) svc->code.push_back("s_barrier_wait 0");
+      svc->code.push_back("v_nop");
+      svc->code.push_back("s_endpgm");
+      auto noop_cb = [](rocprofiler_thread_trace_decoder_record_type_t, void*,
+                        uint64_t, void*) {
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      };
+      Stitcher stitcher(svc, noop_cb, nullptr);
+      stitcher.setgfxip(12);
+      WaveDataInternal w(0, 0, 0, 0, {0, 1}, true);
+      w.bIsComplete = true;
+      w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+      w.instructions.emplace_back(40, WaveInstCategory::VALU, 1, 0);
+      w.instructions.emplace_back(41, WaveInstCategory::MSG, 3, 0);
+      w.end_time = 44;
+      stitcher.stitch(w);
+      EXPECT_EQ(w.instructions.size(), svc->code.size());
+      EXPECT_LE(my_rocperf_tool_last_stitch_barrier_dedup_checks(),
+                static_cast<uint64_t>(2 * kWaits));
+    }
+
+    // (p) A gfx9 single-message s_barrier (missing barrier-exit IMMED token)
+    //     followed by s_waitcnt (and optionally 24 s_nop instructions) +
+    //     s_mov_b32 + s_endpgm must not absorb the s_waitcnt IMMED token into
+    //     s_barrier, while the paired control preserves all timings.
+    for (int nops : {0, 24}) {
+      const std::string fixture =
+          nops == 0 ? "gfx942_barrier_waitcnt" : "gfx942_barrier_long_nop";
+      for (bool paired : {false, true}) {
+        SCOPED_TRACE(fixture + (paired ? "-paired" : "-single"));
+        auto res = run_native(fixture, 9, [&](WaveDataInternal& w) {
+          w.bIsComplete = true;
+          w.begin_time = 0;
+          w.pc_infos = {{0, {0x00u, 1}}};
+          w.instructions.emplace_back(4, WaveInstCategory::MSG, 4, 0);
+          if (paired) {
+            w.instructions.emplace_back(8, WaveInstCategory::IMMED, 8, 8);
+            w.instructions.emplace_back(16, WaveInstCategory::IMMED, 8, 8);
+          } else {
+            w.instructions.emplace_back(8, WaveInstCategory::IMMED, 16, 16);
+          }
+          int64_t t = 24;
+          for (int k = 0; k < nops; ++k, t += 4)
+            w.instructions.emplace_back(t, WaveInstCategory::IMMED, 4, 4);
+          w.instructions.emplace_back(t + 4, WaveInstCategory::SALU, 4, 0);
+          w.instructions.emplace_back(t + 8, WaveInstCategory::IMMED, 12, 12);
+        });
+        EXPECT_EQ(res.exit_code, 0) << res.err;
+        EXPECT_EQ(res.err.find("Stitch Incomplete"), std::string::npos)
+            << res.err;
+        EXPECT_NE(res.err.find("[summary] 1 trace(s), 1 waves, " +
+                               std::to_string(nops + 4) + " instructions"),
+                  std::string::npos)
+            << res.err;
+        EXPECT_NE(
+            res.out.find(paired ? "\"addr\":\"0x0\",\"inst\":\"s_barrier\","
+                                  "\"n\":1,\"exec_waves\":1,\"dur\":12,"
+                                  "\"stall\":8"
+                                : "\"addr\":\"0x0\",\"inst\":\"s_barrier\","
+                                  "\"n\":1,\"exec_waves\":1,\"dur\":4,"
+                                  "\"stall\":0"),
+            std::string::npos)
+            << res.out;
+        EXPECT_NE(res.out.find(
+                      paired ? "\"addr\":\"0x4\",\"inst\":\"s_waitcnt "
+                               "vmcnt(0)\",\"n\":1,\"exec_waves\":1,\"dur\":8,"
+                               "\"stall\":8"
+                             : "\"addr\":\"0x4\",\"inst\":\"s_waitcnt "
+                               "vmcnt(0)\",\"n\":1,\"exec_waves\":1,\"dur\":16,"
+                               "\"stall\":16"),
+                  std::string::npos)
+            << res.out;
+        EXPECT_NE(res.out.find("\"inst\":\"s_endpgm\",\"n\":1,"
+                               "\"exec_waves\":1,\"dur\":12,\"stall\":12"),
+                  std::string::npos)
+            << res.out;
+      }
+    }
   }
 
   // 9. Gfx9 record swap must not swap across an explicitly anchored next record

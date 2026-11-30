@@ -111,6 +111,41 @@ struct trace_decoder_context {
   // Native wave completion flag from Stitcher::stitch (defaults to true for
   // callbacks that do not go through Stitcher).
   bool current_wave_complete = true;
+  // Consecutive omitted gfx12 s_barrier_wait groups whose shared gap was
+  // split into estimated per-PC durations.
+  struct EstimatedWaitKey {
+    std::vector<rocprofiler_thread_trace_decoder_pc_t> pcs;
+    bool operator==(const EstimatedWaitKey& o) const {
+      if (pcs.size() != o.pcs.size()) return false;
+      for (size_t k = 0; k < pcs.size(); ++k) {
+        if (pcs[k].code_object_id != o.pcs[k].code_object_id ||
+            pcs[k].address != o.pcs[k].address)
+          return false;
+      }
+      return true;
+    }
+  };
+  struct EstimatedWaitKeyHash {
+    size_t operator()(const EstimatedWaitKey& k) const noexcept {
+      size_t h = std::hash<size_t>{}(k.pcs.size());
+      for (const auto& pc : k.pcs) {
+        h ^= std::hash<uint64_t>{}(pc.code_object_id) + 0x9e3779b97f4a7c15ULL +
+             (h << 6) + (h >> 2);
+        h ^= std::hash<uint64_t>{}(pc.address) + 0x9e3779b97f4a7c15ULL +
+             (h << 6) + (h >> 2);
+      }
+      return h;
+    }
+  };
+  struct EstimatedWaitSplit {
+    std::vector<rocprofiler_thread_trace_decoder_pc_t> pcs;
+    int64_t total_cycles = 0;
+    uint64_t occurrences = 0;
+  };
+  std::vector<EstimatedWaitSplit> pending_wave_estimated_splits;
+  std::vector<EstimatedWaitSplit> estimated_wait_splits;
+  std::unordered_map<EstimatedWaitKey, size_t, EstimatedWaitKeyHash>
+      estimated_wait_split_index;
   // Distinct non-NONE decoder INFO notifications in first-seen order.
   std::vector<rocprofiler_thread_trace_decoder_info_t> decoder_infos;
 
@@ -168,6 +203,19 @@ void record_wave_isa_failure(trace_decoder_context& ctx,
 void on_stitch_wave_begin(int is_complete, void* userdata) {
   auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
   ctx.current_wave_complete = (is_complete != 0);
+  ctx.pending_wave_estimated_splits.clear();
+}
+
+void on_stitch_estimated_wait_split(
+    const rocprofiler_thread_trace_decoder_pc_t* pcs, size_t pc_count,
+    int64_t total_cycles, void* userdata) {
+  auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
+  if (!pcs || pc_count < 2 || total_cycles <= 0) return;
+  trace_decoder_context::EstimatedWaitSplit split;
+  split.pcs.assign(pcs, pcs + pc_count);
+  split.total_cycles = total_cycles;
+  split.occurrences = 1;
+  ctx.pending_wave_estimated_splits.push_back(std::move(split));
 }
 
 void on_stitch_required_isa_failure(rocprofiler_thread_trace_decoder_pc_t pc,
@@ -214,8 +262,11 @@ void on_stitch_required_isa_failure(rocprofiler_thread_trace_decoder_pc_t pc,
 struct ScopedStitchProvenanceObserver {
   explicit ScopedStitchProvenanceObserver(trace_decoder_context& ctx)
       : prev_(my_rocperf_tool_set_stitch_provenance_observer(
-            {&on_stitch_wave_begin, &on_stitch_required_isa_failure, &ctx})) {}
+            {&on_stitch_wave_begin, &on_stitch_required_isa_failure, &ctx})),
+        prev_est_(my_rocperf_tool_set_stitch_estimated_wait_observer(
+            {&on_stitch_estimated_wait_split, &ctx})) {}
   ~ScopedStitchProvenanceObserver() {
+    my_rocperf_tool_set_stitch_estimated_wait_observer(prev_est_);
     my_rocperf_tool_set_stitch_provenance_observer(prev_);
   }
   ScopedStitchProvenanceObserver(const ScopedStitchProvenanceObserver&) =
@@ -225,6 +276,7 @@ struct ScopedStitchProvenanceObserver {
 
  private:
   my_rocperf_tool_stitch_provenance_observer_t prev_;
+  my_rocperf_tool_stitch_estimated_wait_observer_t prev_est_;
 };
 
 rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
@@ -294,6 +346,8 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
       // are consistent across all --report modes (including none/loop_summary).
       const bool wave_complete = ctx.current_wave_complete;
       ctx.current_wave_complete = true;
+      auto wave_estimated_splits = std::move(ctx.pending_wave_estimated_splits);
+      ctx.pending_wave_estimated_splits.clear();
       ctx.wave_failed_isa_lookups.clear();
       if (ctx.unresolved_raw_pc_addr || ctx.unknown_code_object_id ||
           ctx.code_object_decode_error || !trace_events || trace_size == 0) {
@@ -339,6 +393,18 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
         break;
       for (size_t wave_n = 0; wave_n < trace_size; wave_n++)
         ctx.analysis.add_wave(waves[wave_n], wave_complete);
+      for (auto& split : wave_estimated_splits) {
+        trace_decoder_context::EstimatedWaitKey key{split.pcs};
+        auto [it, inserted] = ctx.estimated_wait_split_index.emplace(
+            std::move(key), ctx.estimated_wait_splits.size());
+        if (!inserted) {
+          auto& existing = ctx.estimated_wait_splits[it->second];
+          existing.total_cycles += split.total_cycles;
+          existing.occurrences += split.occurrences;
+        } else {
+          ctx.estimated_wait_splits.push_back(std::move(split));
+        }
+      }
       break;
     }
     case ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO: {
@@ -635,6 +701,33 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
     const char* msg = rocprof_trace_decoder_get_info_string(info);
     writef(summary.diagnostics, "WARNING: {}: {}\n", att_path.path,
            msg ? msg : "Unknown info parameter.");
+  }
+  for (const auto& split : decoder_ctx.estimated_wait_splits) {
+    std::string pc_list;
+    constexpr size_t kMaxListedPcs = 8;
+    const size_t show = std::min(split.pcs.size(), kMaxListedPcs);
+    for (size_t k = 0; k < show; ++k) {
+      if (k > 0) pc_list += ", ";
+      writef(pc_list, "0x{:x} (code_object={})", split.pcs[k].address,
+             split.pcs[k].code_object_id);
+    }
+    if (split.pcs.size() > kMaxListedPcs) {
+      writef(pc_list, ", ... (+{} more)", split.pcs.size() - kMaxListedPcs);
+    }
+    if (split.occurrences == 1) {
+      writef(summary.diagnostics,
+             "WARNING: {}: estimated per-PC durations for {} consecutive "
+             "omitted s_barrier_wait instructions sharing a {}-cycle gap "
+             "({})\n",
+             att_path.path, split.pcs.size(), split.total_cycles, pc_list);
+    } else {
+      writef(summary.diagnostics,
+             "WARNING: {}: estimated per-PC durations for {} consecutive "
+             "omitted s_barrier_wait instructions sharing {} cycles across "
+             "{} occurrence(s) ({})\n",
+             att_path.path, split.pcs.size(), split.total_cycles,
+             split.occurrences, pc_list);
+    }
   }
   if (!code_object_decode_error &&
       parse_res != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS &&
