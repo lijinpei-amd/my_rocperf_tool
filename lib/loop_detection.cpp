@@ -17,6 +17,7 @@ namespace my_rocperf_tool {
 namespace {
 thread_local uint64_t g_last_reachability_visits = 0;
 thread_local uint64_t g_last_transitive_visits = 0;
+thread_local uint64_t g_last_shared_header_pair_checks = 0;
 }  // namespace
 
 namespace detail {
@@ -25,6 +26,9 @@ uint64_t last_detect_loops_reachability_visits() {
 }
 uint64_t last_detect_loops_transitive_visits() {
   return g_last_transitive_visits;
+}
+uint64_t last_detect_loops_shared_header_pair_checks() {
+  return g_last_shared_header_pair_checks;
 }
 }  // namespace detail
 
@@ -36,6 +40,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
                           bool wave_complete) {
   g_last_reachability_visits = 0;
   g_last_transitive_visits = 0;
+  g_last_shared_header_pair_checks = 0;
   WaveLoopInfo result;
   result.cu = wave.cu;
   result.simd = wave.simd;
@@ -839,6 +844,14 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
               ps.last_pc = inst_key;
               ps.last_taken_pc = inst_key;
               ps.last_was_exit_guard = true;
+              if (!pe.seen_exit.empty()) {
+                auto& exited = seen_exit[header];
+                exited = std::move(pe.seen_exit);
+                for (const auto& prev_edge : exited) {
+                  for (const PcKey& pk : pe.probe_pcs)
+                    post_exit_pcs[prev_edge].insert(pk);
+                }
+              }
               pending_exits.erase(p_it);
               just_woken.insert(header);
             } else {
@@ -864,9 +877,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
                 (p_it->second.last_taken_pc != p_it->second.last_pc &&
                  taken_reachable(header, p_it->second.last_taken_pc, inst_key));
             const bool detour_guard_candidate =
-                !reachable && p_it->second.seen_exit.empty() &&
-                can_probe_detour_guard(header, p_it->second.last_taken_pc,
-                                       inst_key);
+                !reachable && can_probe_detour_guard(
+                                  header, p_it->second.last_taken_pc, inst_key);
             const bool wake_now =
                 reachable || (detour_guard_candidate &&
                               is_exit_guard_branch(header, inst_key,
@@ -993,18 +1005,42 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       if (auto src_it = shared_edges_by_source.find(inst_key);
           src_it != shared_edges_by_source.end()) {
         for (const auto& edge : src_it->second) {
+          ++g_last_shared_header_pair_checks;
           const HeaderKey header{edge.code_object_id, edge.target_addr};
           if (pass_states.count(header) == 0) {
             if (header_seen_or_started.count(header) != 0) {
-              if (taken && *taken == edge) {
-                if (auto p_it = pending_exits.find(header);
-                    p_it != pending_exits.end()) {
-                  const auto& prev_exited = p_it->second.seen_exit;
-                  if (std::find(prev_exited.begin(), prev_exited.end(), edge) ==
-                      prev_exited.end()) {
+              if (auto p_it = pending_exits.find(header);
+                  p_it != pending_exits.end()) {
+                const bool edge_taken = taken && *taken == edge;
+                const auto& prev_exited = p_it->second.seen_exit;
+                const bool edge_not_seen =
+                    std::find(prev_exited.begin(), prev_exited.end(), edge) ==
+                    prev_exited.end();
+                if (edge_taken) {
+                  if (edge_not_seen) {
                     for (const auto& prev_edge : prev_exited)
                       exits_into.insert({prev_edge, edge});
                   }
+                  pending_exits.erase(p_it);
+                } else if (!jump_unknown_target && !prev_exited.empty() &&
+                           edge_not_seen &&
+                           can_probe_detour_guard(
+                               header, p_it->second.last_taken_pc, inst_key)) {
+                  auto& ps = pass_states[header];
+                  ps.pcs = std::move(p_it->second.pcs);
+                  ps.step = p_it->second.step;
+                  ps.pcs[inst_key] = ++ps.step;
+                  ps.last_pc = inst_key;
+                  ps.last_taken_pc = inst_key;
+                  ps.last_was_exit_guard = false;
+                  auto& exited = seen_exit[header];
+                  exited = std::move(p_it->second.seen_exit);
+                  for (const auto& prev_edge : exited) {
+                    exits_into.insert({prev_edge, edge});
+                    post_exit_pcs[prev_edge].insert(inst_key);
+                  }
+                  non_taken_counts[edge]++;
+                  exited.push_back(edge);
                   pending_exits.erase(p_it);
                 }
               }
@@ -1092,6 +1128,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       for (size_t u = 0; u < n; ++u) {
         ordered_bits[u * words + (u >> 6)] |= uint64_t{1} << (u & 63u);
         for (size_t v = u + 1; v < n; ++v) {
+          ++g_last_shared_header_pair_checks;
           const bool uv = exits_into.count({edges[u], edges[v]}) != 0;
           const bool vu = exits_into.count({edges[v], edges[u]}) != 0;
           if (uv) {
@@ -1208,6 +1245,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         bool added_1b = false;
         for (size_t a = 0; a < edges.size(); ++a) {
           for (size_t b = a + 1; b < edges.size(); ++b) {
+            ++g_last_shared_header_pair_checks;
             const BackEdge& ea = edges[a];
             const BackEdge& eb = edges[b];
             if (exits_into.count({ea, eb}) != 0 ||
@@ -1240,6 +1278,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
             bool added = false;
             for (size_t a = 0; a < edges.size(); ++a) {
               for (size_t b = a + 1; b < edges.size(); ++b) {
+                ++g_last_shared_header_pair_checks;
                 const BackEdge& ea = edges[a];
                 const BackEdge& eb = edges[b];
                 if (exits_into.count({ea, eb}) != 0 ||
@@ -1282,6 +1321,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         bool added_2b = false;
         for (size_t a = 0; a < edges.size(); ++a) {
           for (size_t b = a + 1; b < edges.size(); ++b) {
+            ++g_last_shared_header_pair_checks;
             const BackEdge& ea = edges[a];
             const BackEdge& eb = edges[b];
             if (exits_into.count({ea, eb}) != 0 ||

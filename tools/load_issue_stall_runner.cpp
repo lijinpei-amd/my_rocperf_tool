@@ -783,11 +783,30 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
     if (group.pcs.size() > kMaxListedPcs) {
       writef(pc_list, ", ... (+{} more)", group.pcs.size() - kMaxListedPcs);
     }
-    writef(summary.diagnostics,
-           "WARNING: {}: ambiguous IMMED wait-token assignment across {} "
-           "s_barrier_wait instructions ({}); per-PC wait/stall attribution is "
-           "an estimate\n",
-           att_path.path, group.pcs.size(), pc_list);
+    bool is_classic_barrier = false;
+    if (!group.pcs.empty()) {
+      if (const auto* obj =
+              disas->find_code_object(group.pcs[0].code_object_id)) {
+        if (auto kind = obj->try_kind_at(group.pcs[0].address)) {
+          is_classic_barrier = (kind->cls == InstClass::ClassicBarrier);
+        } else {
+          llvm::consumeError(kind.takeError());
+        }
+      }
+    }
+    if (is_classic_barrier) {
+      writef(summary.diagnostics,
+             "WARNING: {}: ambiguous barrier-token pairing across {} "
+             "s_barrier instructions ({}); per-PC barrier timing attribution "
+             "is an estimate\n",
+             att_path.path, group.pcs.size(), pc_list);
+    } else {
+      writef(summary.diagnostics,
+             "WARNING: {}: ambiguous IMMED wait-token assignment across {} "
+             "s_barrier_wait instructions ({}); per-PC wait/stall attribution "
+             "is an estimate\n",
+             att_path.path, group.pcs.size(), pc_list);
+    }
   }
   if (!code_object_decode_error &&
       parse_res != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS &&

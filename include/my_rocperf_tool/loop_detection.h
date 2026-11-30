@@ -109,6 +109,10 @@ uint64_t last_detect_loops_reachability_visits();
 /// Number of edge visits performed by `close_transitively` during the current
 /// thread's most recent `detect_loops` call.
 uint64_t last_detect_loops_transitive_visits();
+/// Number of indexed closing-branch lookups and directed-pair nesting checks
+/// performed for shared-header loops during the current thread's most recent
+/// `detect_loops` call.
+uint64_t last_detect_loops_shared_header_pair_checks();
 }  // namespace detail
 
 }  // namespace my_rocperf_tool
