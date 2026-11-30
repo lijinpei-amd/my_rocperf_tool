@@ -3121,8 +3121,9 @@ TEST_F(
         << overlapping_wait.out;
 
     // (g) Consecutive omitted s_barrier_wait 0 (0x4) and s_barrier_wait 1 (0x8)
-    //     preceding s_nop (0xc, dur=13, stall=12) must omit both waits and keep
-    //     all 6 instructions with 12 stall cycles on 0xc.
+    //     preceding abutting s_nop (0xc, time=5, dur=13, stall=12) must omit
+    //     both waits (0-duration each) and preserve s_nop's exact measured
+    //     issue/completion timing (dur=13, stall=12, issue=1, rel_issue=13).
     auto chain_wait =
         run_native("gfx1200_barwait_chain", 12, [](WaveDataInternal& w) {
           w.exclude_barrier_wait = true;
@@ -3139,17 +3140,20 @@ TEST_F(
         chain_wait.err.find("[summary] 1 trace(s), 1 waves, 6 instructions"),
         std::string::npos)
         << chain_wait.err;
-    EXPECT_NE(
-        chain_wait.out.find("\"addr\":\"0x4\",\"inst\":\"s_barrier_wait 0\""),
-        std::string::npos)
+    EXPECT_NE(chain_wait.out.find("\"addr\":\"0x4\",\"inst\":\"s_barrier_wait "
+                                  "0\",\"n\":1,\"exec_waves\":1,\"dur\":0,"
+                                  "\"stall\":0"),
+              std::string::npos)
         << chain_wait.out;
-    EXPECT_NE(
-        chain_wait.out.find("\"addr\":\"0x8\",\"inst\":\"s_barrier_wait 1\""),
-        std::string::npos)
+    EXPECT_NE(chain_wait.out.find("\"addr\":\"0x8\",\"inst\":\"s_barrier_wait "
+                                  "1\",\"n\":1,\"exec_waves\":1,\"dur\":0,"
+                                  "\"stall\":0"),
+              std::string::npos)
         << chain_wait.out;
     EXPECT_NE(chain_wait.out.find("\"addr\":\"0xc\",\"inst\":\"s_nop "
-                                  "0\",\"n\":1,\"exec_waves\":1,\"dur\":12,"
-                                  "\"stall\":12"),
+                                  "0\",\"n\":1,\"exec_waves\":1,\"dur\":13,"
+                                  "\"stall\":12,\"idle\":0,\"issue\":1,"
+                                  "\"rel_issue\":13"),
               std::string::npos)
         << chain_wait.out;
 
@@ -3197,6 +3201,74 @@ TEST_F(
             std::string::npos)
             << long_wait.out;
       }
+    }
+
+    // (i) Lookahead after an omitted s_barrier_wait must follow the explicit
+    //     NEW_PC target of an indirect transfer (s_setpc_b64 at 0xc jumping to
+    //     0x14 vs falling through to 0x10), keeping all 5 instructions and
+    //     s_nop 0x8's measured 13-cycle / 12-stall timing.
+    for (bool take : {false, true}) {
+      SCOPED_TRACE(take ? "setpc-taken" : "setpc-fallthrough");
+      auto setpc_wait =
+          run_native("gfx1200_barwait_setpc", 12, [&](WaveDataInternal& w) {
+            w.exclude_barrier_wait = true;
+            w.bIsComplete = true;
+            w.begin_time = 0;
+            w.pc_infos = {{0, {0x00u, 1}}, {3, {take ? 0x14u : 0x10u, 1}}};
+            w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+            w.instructions.emplace_back(5, WaveInstCategory::IMMED, 13, 12);
+            w.instructions.emplace_back(20, WaveInstCategory::SALU, 1, 0);
+            w.instructions.emplace_back(21, WaveInstCategory::MSG, 3, 0);
+          });
+      EXPECT_EQ(setpc_wait.exit_code, 0) << setpc_wait.err;
+      EXPECT_EQ(setpc_wait.err.find("Stitch Incomplete"), std::string::npos)
+          << setpc_wait.err;
+      EXPECT_NE(
+          setpc_wait.err.find("[summary] 1 trace(s), 1 waves, 5 instructions"),
+          std::string::npos)
+          << setpc_wait.err;
+      EXPECT_NE(setpc_wait.out.find("\"addr\":\"0x8\",\"inst\":\"s_nop "
+                                    "0\",\"n\":1,\"exec_waves\":1,\"dur\":13,"
+                                    "\"stall\":12,\"idle\":0,\"issue\":1,"
+                                    "\"rel_issue\":13"),
+                std::string::npos)
+          << setpc_wait.out;
+      EXPECT_NE(
+          setpc_wait.out.find(take ? "\"addr\":\"0x14\",\"inst\":\"s_endpgm\""
+                                   : "\"addr\":\"0x10\",\"inst\":\"s_endpgm\""),
+          std::string::npos)
+          << setpc_wait.out;
+    }
+
+    // (j) Repeated omitted s_barrier_wait inside a loop (2000 iterations) must
+    //     reuse wave-scoped lookahead memoization instead of rescanning the
+    //     tail quadratically, stitching all 3*N+2 = 6002 instructions cleanly.
+    {
+      constexpr int kIters = 2000;
+      auto loop_wait =
+          run_native("gfx1200_barwait_loop", 12, [](WaveDataInternal& w) {
+            w.exclude_barrier_wait = true;
+            w.bIsComplete = true;
+            w.begin_time = 0;
+            w.pc_infos = {{0, {0x00u, 1}}};
+            w.instructions.emplace_back(1, WaveInstCategory::IMMED, 1, 0);
+            for (int i = 1; i <= kIters; ++i) {
+              w.instructions.emplace_back(3 * i, WaveInstCategory::IMMED, 1, 0);
+              w.instructions.emplace_back(
+                  3 * i + 1,
+                  i < kIters ? WaveInstCategory::JUMP : WaveInstCategory::NEXT,
+                  1, 0);
+            }
+            w.instructions.emplace_back(kIters * 3 + 2, WaveInstCategory::MSG,
+                                        1, 0);
+          });
+      EXPECT_EQ(loop_wait.exit_code, 0) << loop_wait.err;
+      EXPECT_EQ(loop_wait.err.find("Stitch Incomplete"), std::string::npos)
+          << loop_wait.err;
+      EXPECT_NE(loop_wait.err.find(
+                    "[summary] 1 trace(s), 1 waves, 6002 instructions"),
+                std::string::npos)
+          << loop_wait.err;
     }
   }
 

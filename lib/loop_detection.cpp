@@ -130,6 +130,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
 
     llvm::DenseMap<BackEdge, llvm::SmallDenseSet<PcKey, 16>> taken_pass_pcs;
     llvm::DenseMap<HeaderKey, llvm::DenseSet<PcKey>> union_taken_pcs;
+    llvm::DenseMap<HeaderKey, llvm::DenseMap<PcKey, uint64_t>> max_taken_source;
     llvm::DenseMap<HeaderKey, llvm::SmallDenseSet<EdgeKey, 16>>
         union_taken_edges;
     llvm::DenseMap<HeaderKey,
@@ -145,34 +146,43 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
     {
       llvm::DenseMap<HeaderKey, size_t> last_header_index;
 
-      auto ingest_taken_span =
-          [&](const BackEdge& edge, const HeaderKey& header,
-              std::optional<size_t> start_idx, size_t end_idx) {
-            auto& pcs = taken_pass_pcs[edge];
-            auto& u_pcs = union_taken_pcs[header];
-            if (start_idx) {
-              std::optional<PcKey> last_pc;
-              for (size_t k = *start_idx; k <= end_idx; ++k) {
-                const auto& rec = wave.instructions_array[k];
-                if (is_null_pc(rec)) continue;
-                const PcKey pc_k{rec.pc.code_object_id, rec.pc.address};
-                pcs.insert(pc_k);
-                u_pcs.insert(pc_k);
-                if (last_pc &&
-                    union_taken_edges[header].insert({*last_pc, pc_k}).second &&
-                    pc_k != header) {
-                  taken_adj[header][*last_pc].push_back(pc_k);
-                  auto& hdrs = taken_headers_by_target[pc_k];
-                  if (std::find(hdrs.begin(), hdrs.end(), header) == hdrs.end())
-                    hdrs.push_back(header);
-                }
-                last_pc = pc_k;
-              }
+      auto ingest_taken_span = [&](const BackEdge& edge,
+                                   const HeaderKey& header,
+                                   std::optional<size_t> start_idx,
+                                   size_t end_idx) {
+        auto& pcs = taken_pass_pcs[edge];
+        auto& u_pcs = union_taken_pcs[header];
+        auto& max_src = max_taken_source[header];
+        auto record_max_src = [&](const PcKey& pc_k) {
+          auto [ms_it, ms_ins] = max_src.try_emplace(pc_k, edge.source_addr);
+          if (!ms_ins && edge.source_addr > ms_it->second)
+            ms_it->second = edge.source_addr;
+        };
+        if (start_idx) {
+          std::optional<PcKey> last_pc;
+          for (size_t k = *start_idx; k <= end_idx; ++k) {
+            const auto& rec = wave.instructions_array[k];
+            if (is_null_pc(rec)) continue;
+            const PcKey pc_k{rec.pc.code_object_id, rec.pc.address};
+            pcs.insert(pc_k);
+            u_pcs.insert(pc_k);
+            record_max_src(pc_k);
+            if (last_pc &&
+                union_taken_edges[header].insert({*last_pc, pc_k}).second &&
+                pc_k != header) {
+              taken_adj[header][*last_pc].push_back(pc_k);
+              auto& hdrs = taken_headers_by_target[pc_k];
+              if (std::find(hdrs.begin(), hdrs.end(), header) == hdrs.end())
+                hdrs.push_back(header);
             }
-            const PcKey src_pc{edge.code_object_id, edge.source_addr};
-            pcs.insert(src_pc);
-            u_pcs.insert(src_pc);
-          };
+            last_pc = pc_k;
+          }
+        }
+        const PcKey src_pc{edge.code_object_id, edge.source_addr};
+        pcs.insert(src_pc);
+        u_pcs.insert(src_pc);
+        record_max_src(src_pc);
+      };
 
       for (size_t i = 0; i < wave.instructions_size; ++i) {
         const auto& inst = wave.instructions_array[i];
@@ -227,23 +237,37 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
     // moves the header out of active pass_states into dormant pending_exits
     // (doing zero work across intervening code or epilogues). A dormant header
     // wakes back up when execution rejoins a target PC reachable from its
-    // pre-detour origin `last_pc` in `taken_adj[header]` without crossing the
-    // header (or advances forward into a taken in-range PC while `seen_exit` is
-    // empty), preventing epilogue helper calls from reopening a completed pass.
-    // Pending exits confirmed by header re-entry go into `reentry_exit_passes`
-    // (Tier 2a-strong), while wave-end exits go into `wave_end_exit_passes`
-    // (Tier 2a-weak); WAVE_NOT_FINISHED cutoffs and active `pass_states` at
-    // wave end never fabricate an exit.
+    // pre-detour origin `last_pc` / `last_taken_pc` in `taken_adj[header]`
+    // without crossing the header (or crosses from an inner edge's taken PC
+    // into a strictly enclosing larger-source_addr edge's taken PC while
+    // `seen_exit` is empty), preventing epilogue helper calls from reopening a
+    // completed pass. Pending exits confirmed by header re-entry go into
+    // `reentry_exit_passes` (Tier 2a-strong), while wave-end exits go into
+    // `wave_end_exit_passes` (Tier 2a-weak); incomplete waves,
+    // WAVE_NOT_FINISHED cutoffs, and active `pass_states` at wave end never
+    // fabricate an exit.
     struct HeaderPassState {
       PcKey last_pc;
+      PcKey last_taken_pc;
       uint32_t step = 0;
       llvm::SmallDenseMap<PcKey, uint32_t, 16> pcs;
     };
     struct PendingExit {
       PcKey last_pc;
+      PcKey last_taken_pc;
       uint32_t step = 0;
       llvm::SmallDenseMap<PcKey, uint32_t, 16> pcs;
       llvm::SmallVector<BackEdge, 4> seen_exit;
+    };
+    auto transitions_to_larger_edge = [&](const HeaderKey& header,
+                                          const PcKey& from_pc,
+                                          const PcKey& to_pc) -> bool {
+      const auto m_it = max_taken_source.find(header);
+      if (m_it == max_taken_source.end()) return false;
+      const auto from_it = m_it->second.find(from_pc);
+      const auto to_it = m_it->second.find(to_pc);
+      return from_it != m_it->second.end() && to_it != m_it->second.end() &&
+             to_it->second > from_it->second;
     };
     using ExitPassOrder = llvm::SmallVector<std::pair<PcKey, uint32_t>, 4>;
     llvm::DenseMap<HeaderKey, llvm::DenseMap<EdgeKey, bool>> reach_cache;
@@ -344,6 +368,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         seen_exit.erase(inst_key);
         auto& ps = pass_states[inst_key];
         ps.last_pc = inst_key;
+        ps.last_taken_pc = inst_key;
         ps.step = 1;
         ps.pcs.clear();
         ps.pcs[inst_key] = 1;
@@ -356,15 +381,21 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
           for (const HeaderKey& header : t_it->second) {
             auto p_it = pending_exits.find(header);
             if (p_it == pending_exits.end()) continue;
-            const bool in_range_rejoin = p_it->second.seen_exit.empty() &&
-                                         in_header_range(header, inst_key);
-            if (taken_reachable(header, p_it->second.last_pc, inst_key) ||
-                in_range_rejoin) {
+            const bool enclosing_rejoin =
+                p_it->second.seen_exit.empty() &&
+                transitions_to_larger_edge(header, p_it->second.last_taken_pc,
+                                           inst_key);
+            const bool reachable =
+                taken_reachable(header, p_it->second.last_pc, inst_key) ||
+                (p_it->second.last_taken_pc != p_it->second.last_pc &&
+                 taken_reachable(header, p_it->second.last_taken_pc, inst_key));
+            if (reachable || enclosing_rejoin) {
               auto& ps = pass_states[header];
               ps.pcs = std::move(p_it->second.pcs);
               ps.step = p_it->second.step;
               ps.pcs[inst_key] = ++ps.step;
               ps.last_pc = inst_key;
+              ps.last_taken_pc = inst_key;
               if (!p_it->second.seen_exit.empty()) {
                 auto& exited = seen_exit[header];
                 exited = std::move(p_it->second.seen_exit);
@@ -387,15 +418,22 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         const auto up_it = union_taken_pcs.find(header);
         const bool in_taken_pc = up_it != union_taken_pcs.end() &&
                                  up_it->second.count(inst_key) != 0;
+        const bool has_seen_exit = seen_exit.count(header) != 0;
+        const bool can_stay_outside =
+            in_taken_pc &&
+            (taken_reachable(header, ps.last_pc, inst_key) ||
+             (ps.last_taken_pc != ps.last_pc &&
+              taken_reachable(header, ps.last_taken_pc, inst_key)) ||
+             (!has_seen_exit &&
+              transitions_to_larger_edge(header, ps.last_taken_pc, inst_key)));
         const bool should_retire =
-            (!in_any_edge &&
-             (!in_taken_pc ||
-              !taken_reachable(header, ps.last_pc, inst_key))) ||
+            (!in_any_edge && !can_stay_outside) ||
             (in_any_edge && !in_taken_pc &&
              inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
         if (should_retire) {
           PendingExit& pe = pending_exits[header];
           pe.last_pc = ps.last_pc;
+          pe.last_taken_pc = ps.last_taken_pc;
           pe.step = ps.step;
           pe.pcs = std::move(ps.pcs);
           pe.seen_exit.clear();
@@ -408,6 +446,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         }
         ps.pcs[inst_key] = ++ps.step;
         ps.last_pc = inst_key;
+        if (in_taken_pc) ps.last_taken_pc = inst_key;
         if (auto it = seen_exit.find(header); it != seen_exit.end()) {
           for (const auto& prev_edge : it->second)
             post_exit_pcs[prev_edge].insert(inst_key);

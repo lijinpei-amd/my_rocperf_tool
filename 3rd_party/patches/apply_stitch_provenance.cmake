@@ -47,7 +47,7 @@ function(apply_rocprof_stitch_provenance orig_path out_path)
   set(_old_1 "#define MAX_FAILED_STTICHES 1000")
   set(_new_1 "#define MAX_FAILED_STTICHES 1000
 
-#include <unordered_set>
+#include <algorithm>
 #include \"stitch_provenance.h\"
 
 extern \"C\"
@@ -190,28 +190,54 @@ inline bool is_skipped_category(InstCategory cat)
     bool in_mismatch_scan = false;
 
     barrier_list_t barrier_gap{};
+    struct WaitLookKey
+    {
+        size_t idx;
+        uint64_t coid;
+        uint64_t addr;
+        int type;
+        bool check_anchor;
+        bool operator==(const WaitLookKey& o) const
+        {
+            return idx == o.idx && coid == o.coid && addr == o.addr &&
+                   type == o.type && check_anchor == o.check_anchor;
+        }
+    };
+    struct WaitLookKeyHash
+    {
+        size_t operator()(const WaitLookKey& s) const noexcept
+        {
+            size_t h = std::hash<size_t>{}(s.idx);
+            h ^= std::hash<uint64_t>{}(s.coid) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint64_t>{}(s.addr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<int>{}(s.type) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<bool>{}(s.check_anchor) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    // Wave-scoped memoization for gfx12 barrier-wait lookahead: 0=active, 1=false, 2=true.
+    std::unordered_map<WaitLookKey, uint8_t, WaitLookKeyHash> wait_lookahead_memo;
 
     auto explicit_pc_at = [&](int idx) -> std::optional<pcinfo_t>
     {
         if (bValid(insts.at(idx).pc)) return insts.at(idx).pc;
-        for (size_t k = pc_info_index; k < wave.pc_infos.size(); ++k)
-        {
-            if (wave.pc_infos.at(k).first > idx) break;
-            if (wave.pc_infos.at(k).first == idx && bValid(wave.pc_infos.at(k).second))
-                return wave.pc_infos.at(k).second;
-        }
+        const size_t uidx = static_cast<size_t>(idx);
+        auto it = std::lower_bound(
+            wave.pc_infos.begin() + pc_info_index, wave.pc_infos.end(), uidx,
+            [](const std::pair<size_t, pcinfo_t>& entry, size_t target) { return entry.first < target; });
+        for (; it != wave.pc_infos.end() && it->first == uidx; ++it)
+            if (bValid(it->second)) return it->second;
         return std::nullopt;
     };
 
     auto has_any_explicit_pc = [&](int idx) -> bool
     {
         if (bValid(insts.at(idx).pc)) return true;
-        for (size_t k = pc_info_index; k < wave.pc_infos.size(); ++k)
-        {
-            if (wave.pc_infos.at(k).first > idx) break;
-            if (wave.pc_infos.at(k).first == idx) return true;
-        }
-        return false;
+        const size_t uidx = static_cast<size_t>(idx);
+        auto it = std::lower_bound(
+            wave.pc_infos.begin() + pc_info_index, wave.pc_infos.end(), uidx,
+            [](const std::pair<size_t, pcinfo_t>& entry, size_t target) { return entry.first < target; });
+        return it != wave.pc_infos.end() && it->first == uidx;
     };
 
     auto successor_needs_target = [&](int idx) -> bool
@@ -590,131 +616,248 @@ inline bool is_skipped_category(InstCategory cat)
                         return false;
                     }
                 };
-                struct LookState
+                auto is_indirect_transfer = [](const assemblyLinePtr& cur, int inst2cat) -> bool
                 {
-                    size_t idx;
-                    pcinfo_t pc;
-                    int type;
-                    bool operator==(const LookState& o) const
-                    {
-                        return idx == o.idx && type == o.type &&
-                               pc.code_object_id == o.pc.code_object_id &&
-                               pc.address == o.pc.address;
-                    }
+                    if (!cur) return false;
+                    if (cur->cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP &&
+                        !bValid(cur->to_line))
+                        return true;
+                    const auto& s = cur->line;
+                    return s.find(\"s_setpc\") == 0 || s.find(\"s_set_pc\") == 0 ||
+                           s.find(\"s_swappc\") == 0 || s.find(\"s_swap_pc\") == 0 ||
+                           s.find(\"s_call\") == 0 || s.find(\"s_rfe\") == 0;
                 };
-                struct LookStateHash
+                struct WaitFrame
                 {
-                    size_t operator()(const LookState& s) const noexcept
-                    {
-                        size_t h = std::hash<size_t>{}(s.idx);
-                        h ^= std::hash<uint64_t>{}(s.pc.code_object_id) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-                        h ^= std::hash<uint64_t>{}(s.pc.address) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-                        h ^= std::hash<int>{}(s.type) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-                        return h;
-                    }
+                    WaitLookKey key;
+                    bool has_alt = false;
+                    size_t alt_idx = 0;
+                    assemblyLinePtr alt_la = nullptr;
+                    int alt_type = 0;
+                    bool alt_check_anchor = false;
                 };
-                struct LookItem
-                {
-                    size_t idx;
-                    assemblyLinePtr la;
-                    int type;
-                };
-                std::vector<LookItem> worklist;
-                std::unordered_set<LookState, LookStateHash> visited;
-                bool used_branch = false;
-                worklist.push_back({static_cast<size_t>(inst_index), next, 0});
-                bool matched = false;
-                while (!worklist.empty() && !matched)
-                {
-                    LookItem cur = std::move(worklist.back());
-                    worklist.pop_back();
-                    size_t idx = cur.idx;
-                    assemblyLinePtr la = std::move(cur.la);
-                    int type = cur.type;
+                std::vector<WaitFrame> frames;
+                size_t idx = static_cast<size_t>(inst_index);
+                assemblyLinePtr la = next;
+                int type = 0;
+                bool check_anchor = false;
+                bool result = false;
 
-                    for (;;)
+                for (;;)
+                {
+                    bool have_result = false;
+                    while (idx < wave.instructions.size() &&
+                           wave.instructions.at(idx).category == WaveInstCategory::TRAP)
+                        idx++;
+                    if (idx >= wave.instructions.size() ||
+                        wave.instructions.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
                     {
-                        while (idx < wave.instructions.size() &&
-                               wave.instructions.at(idx).category == WaveInstCategory::TRAP)
-                            idx++;
-                        if (idx >= wave.instructions.size() ||
-                            wave.instructions.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
-                        {
-                            matched = true;
-                            break;
-                        }
+                        result = true;
+                        have_result = true;
+                    }
+                    else
+                    {
                         while (la && is_skipped_category(la->cat)) la = next_code(la, false);
-                        if (!la) break;
-                        if (used_branch && !visited.insert({idx, la->addr, type}).second) break;
+                        if (!la)
+                        {
+                            result = false;
+                            have_result = true;
+                        }
+                    }
 
-                        if (idx > static_cast<size_t>(inst_index))
+                    if (!have_result)
+                    {
+                        WaitLookKey key{idx, la->addr.code_object_id, la->addr.address, type, check_anchor};
+                        auto [it, inserted] = wait_lookahead_memo.emplace(key, uint8_t{0});
+                        if (!inserted)
+                        {
+                            result = (it->second == 2);
+                            have_result = true;
+                        }
+                        else if (check_anchor && has_any_explicit_pc(static_cast<int>(idx)))
                         {
                             if (auto anchor = explicit_pc_at(static_cast<int>(idx)))
                             {
                                 if (anchor_matches(*anchor, la->addr))
                                 {
-                                    matched = true;
-                                    break;
+                                    it->second = 2;
+                                    result = true;
+                                    have_result = true;
                                 }
-                                if (is_opt_wait(la))
+                                else if (is_opt_wait(la))
                                 {
+                                    frames.push_back(WaitFrame{key});
                                     la = next_code(la, false);
                                     continue;
                                 }
-                                break;
+                                else
+                                {
+                                    it->second = 1;
+                                    result = false;
+                                    have_result = true;
+                                }
                             }
-                            if (has_any_explicit_pc(static_cast<int>(idx)))
+                            else
                             {
-                                matched = true;
-                                break;
+                                it->second = 2;
+                                result = true;
+                                have_result = true;
                             }
                         }
-
-                        auto inst2cat = wave.instructions.at(idx).category;
-                        if (is_opt_wait(la))
+                        else if (is_opt_wait(la))
                         {
                             auto after_wait = next_code(la, false);
+                            auto inst2cat = wave.instructions.at(idx).category;
+                            WaitFrame frame{key};
                             if (inst2cat == WaveInstCategory::IMMED)
                             {
-                                if (!used_branch)
-                                {
-                                    used_branch = true;
-                                    visited.insert({idx, la->addr, type});
-                                }
-                                worklist.push_back({idx + 1, after_wait, type});
+                                frame.has_alt = true;
+                                frame.alt_idx = idx + 1;
+                                frame.alt_la = after_wait;
+                                frame.alt_type = type;
+                                frame.alt_check_anchor = true;
                             }
+                            frames.push_back(std::move(frame));
                             la = std::move(after_wait);
                             continue;
                         }
-
-                        auto line2cat = la->cat;
-                        if (!lookahead_inst_matches(inst2cat, line2cat)) break;
-                        idx++;
-                        if (la->line.find(\"s_endpgm\") == 0)
+                        else
                         {
-                            while (idx < wave.instructions.size() &&
-                                   wave.instructions.at(idx).category == WaveInstCategory::TRAP)
-                                idx++;
-                            if (idx >= wave.instructions.size() ||
-                                wave.instructions.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
-                                matched = true;
+                            auto inst2cat = wave.instructions.at(idx).category;
+                            auto line2cat = la->cat;
+                            if (!lookahead_inst_matches(inst2cat, line2cat))
+                            {
+                                it->second = 1;
+                                result = false;
+                                have_result = true;
+                            }
+                            else
+                            {
+                                size_t next_idx = idx + 1;
+                                if (la->line.find(\"s_endpgm\") == 0)
+                                {
+                                    while (next_idx < wave.instructions.size() &&
+                                           wave.instructions.at(next_idx).category == WaveInstCategory::TRAP)
+                                        next_idx++;
+                                    result = next_idx >= wave.instructions.size() ||
+                                             wave.instructions.at(next_idx).category == WaveInstCategory::WAVE_NOT_FINISHED;
+                                    it->second = result ? 2 : 1;
+                                    have_result = true;
+                                }
+                                else
+                                {
+                                    int next_type = type;
+                                    if (inst2cat != WaveInstCategory::IMMED &&
+                                        line2cat != InstCategory::VALU &&
+                                        line2cat != InstCategory::V_MOV_B64)
+                                    {
+                                        if (type != 0 && type != (int) line2cat)
+                                        {
+                                            it->second = 2;
+                                            result = true;
+                                            have_result = true;
+                                        }
+                                        next_type = (int) line2cat;
+                                    }
+                                    if (!have_result)
+                                    {
+                                        bool followed_indirect = false;
+                                        if (is_indirect_transfer(la, inst2cat))
+                                        {
+                                            size_t target_idx = next_idx;
+                                            while (target_idx < wave.instructions.size() &&
+                                                   wave.instructions.at(target_idx).category == WaveInstCategory::TRAP)
+                                                target_idx++;
+                                            if (target_idx >= wave.instructions.size() ||
+                                                wave.instructions.at(target_idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
+                                            {
+                                                it->second = 2;
+                                                result = true;
+                                                have_result = true;
+                                                followed_indirect = true;
+                                            }
+                                            else if (has_any_explicit_pc(static_cast<int>(target_idx)))
+                                            {
+                                                followed_indirect = true;
+                                                if (auto target = explicit_pc_at(static_cast<int>(target_idx)))
+                                                {
+                                                    assemblyLinePtr target_la = nullptr;
+                                                    try
+                                                    {
+                                                        target_la = pctranslator->getcode(*target);
+                                                    }
+                                                    catch (...)
+                                                    {
+                                                        target_la = nullptr;
+                                                    }
+                                                    if (!target_la)
+                                                    {
+                                                        it->second = 2;
+                                                        result = true;
+                                                        have_result = true;
+                                                    }
+                                                    else
+                                                    {
+                                                        frames.push_back(WaitFrame{key});
+                                                        idx = target_idx;
+                                                        la = std::move(target_la);
+                                                        type = next_type;
+                                                        check_anchor = false;
+                                                        continue;
+                                                    }
+                                                }
+                                                else
+                                                {
+                                                    it->second = 2;
+                                                    result = true;
+                                                    have_result = true;
+                                                }
+                                            }
+                                        }
+                                        if (!followed_indirect)
+                                        {
+                                            auto next_la = next_code(
+                                                la, line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP);
+                                            frames.push_back(WaitFrame{key});
+                                            idx = next_idx;
+                                            la = std::move(next_la);
+                                            type = next_type;
+                                            check_anchor = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    while (!frames.empty())
+                    {
+                        WaitFrame& top = frames.back();
+                        if (result)
+                        {
+                            wait_lookahead_memo[top.key] = 2;
+                            frames.pop_back();
+                        }
+                        else if (top.has_alt)
+                        {
+                            top.has_alt = false;
+                            idx = top.alt_idx;
+                            la = std::move(top.alt_la);
+                            type = top.alt_type;
+                            check_anchor = top.alt_check_anchor;
+                            have_result = false;
                             break;
                         }
-                        if (inst2cat != WaveInstCategory::IMMED &&
-                            line2cat != InstCategory::VALU &&
-                            line2cat != InstCategory::V_MOV_B64)
+                        else
                         {
-                            if (type != 0 && type != (int) line2cat)
-                            {
-                                matched = true;
-                                break;
-                            }
-                            type = (int) line2cat;
+                            wait_lookahead_memo[top.key] = 1;
+                            frames.pop_back();
                         }
-                        la = next_code(la, line2cat == InstCategory::BRANCH && inst2cat == WaveInstCategory::JUMP);
                     }
+                    if (have_result) break;
                 }
-                addEntry = matched;
+                addEntry = result;
             }
 
             if (addEntry)
@@ -937,12 +1080,6 @@ inline bool is_skipped_category(InstCategory cat)
         auto& current = wave.instructions.at(index);
 
         int64_t gap_start = std::min(prev_end, current.time);
-        if (prev_end == current.time && current.duration > 1 &&
-            current.duration > static_cast<int32_t>(current.stall))
-        {
-            current.time++;
-            current.duration--;
-        }
         int64_t total_dur = current.time - gap_start;
 
         while (current_time <= gap_start && timeline_index < wave.timeline.size())
