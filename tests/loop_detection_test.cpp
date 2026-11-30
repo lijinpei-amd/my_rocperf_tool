@@ -486,6 +486,57 @@ TEST(DetectLoopsTest, InnerBackEdgeAfterOuterBranchDoesNotFlushOuterLoop) {
   EXPECT_EQ(outer_loop->stats.iteration_count, 2u);
   EXPECT_EQ(outer_loop->stats.total_inst_count, 14u);
   EXPECT_EQ(outer_loop->stats.total_duration, 14u * kDuration);
+
+  EXPECT_EQ(inner_loop->stats.iteration_count, 6u);
+  EXPECT_EQ(inner_loop->stats.total_inst_count, 20u);
+  EXPECT_EQ(inner_loop->stats.total_duration, 20u * kDuration);
+}
+
+// Shared-header nested loop where the inner loop (0x108) exits early to the
+// outer closing branch (0x10c), and the outer branch jumps directly back to
+// the shared header (0x100): the outer back-edge must flush the inner loop's
+// pending early-exit pass (4 inner passes / 40 cycles = 10 cycles/pass).
+TEST(DetectLoopsTest, SharedHeaderOuterBackEdgeClosesInnerEarlyExitPass) {
+  constexpr uint64_t kSharedHeader = 0x100;
+  constexpr uint64_t kInnerMid = 0x104;
+  constexpr uint64_t kInnerBranch = 0x108;
+  constexpr uint64_t kOuterBranch = 0x10c;
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kSharedHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kSharedHeader};
+
+  WaveBuilder builder;
+  for (int outer = 0; outer < 2; ++outer) {
+    // Pass 1 of inner: full 3-instruction pass (12 cycles).
+    builder.inst(kSharedHeader, kSalu)
+        .inst(kInnerMid, kSalu)
+        .inst(kInnerBranch, kJump);
+    // Pass 2 of inner: early exit from kInnerMid directly to kOuterBranch
+    // (2 instructions, 8 cycles).
+    builder.inst(kSharedHeader, kSalu)
+        .inst(kInnerMid, kJump)
+        .inst(kOuterBranch, outer < 1 ? kJump : kNext);
+  }
+
+  auto info = detect_loops(builder.wave());
+  ASSERT_EQ(info.loops.size(), 2u);
+  const DetectedLoop* inner_loop = nullptr;
+  const DetectedLoop* outer_loop = nullptr;
+  for (const auto& loop : info.loops) {
+    if (loop.back_edge == kInner) inner_loop = &loop;
+    if (loop.back_edge == kOuter) outer_loop = &loop;
+  }
+  ASSERT_NE(inner_loop, nullptr);
+  ASSERT_NE(outer_loop, nullptr);
+
+  // 2 full (3 insts) + 2 early-exit (2 insts) = 4 inner passes, 10 insts, 40
+  // cycles (10 cycles/pass).
+  EXPECT_EQ(inner_loop->stats.iteration_count, 4u);
+  EXPECT_EQ(inner_loop->stats.total_inst_count, 10u);
+  EXPECT_EQ(inner_loop->stats.total_duration, 10u * kDuration);
+
+  EXPECT_EQ(outer_loop->stats.iteration_count, 2u);
+  EXPECT_EQ(outer_loop->stats.total_inst_count, 12u);
+  EXPECT_EQ(outer_loop->stats.total_duration, 12u * kDuration);
 }
 
 }  // namespace

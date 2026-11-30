@@ -62,21 +62,21 @@ struct WaveLoopInfo {
   std::vector<DetectedLoop> loops;
 };
 
+/// Non-negative duration cycles for unsigned totals. Preserves negative signed
+/// durations on the record itself for DurationBelowStall diagnostics.
+inline uint64_t duration_cycles(
+    const rocprofiler_thread_trace_decoder_inst_t& inst) {
+  return inst.duration > 0 ? static_cast<uint64_t>(inst.duration) : 0;
+}
+
 /// Compute idle time for an instruction given the previous instruction's
 /// end time. Returns the idle value and updates last_time.
 inline uint32_t compute_idle(
     const rocprofiler_thread_trace_decoder_inst_t& inst, int64_t& last_time) {
   uint32_t idle = 0;
   if (inst.time >= last_time) idle = inst.time - last_time;
-  last_time = inst.time + inst.duration;
+  last_time = inst.time + static_cast<int64_t>(duration_cycles(inst));
   return idle;
-}
-
-/// Non-negative duration cycles for unsigned totals. Preserves negative signed
-/// durations on the record itself for DurationBelowStall diagnostics.
-inline uint64_t duration_cycles(
-    const rocprofiler_thread_trace_decoder_inst_t& inst) {
-  return inst.duration > 0 ? static_cast<uint64_t>(inst.duration) : 0;
 }
 
 /// Returns true if this instruction should be skipped (null PC).

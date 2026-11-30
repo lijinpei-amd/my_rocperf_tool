@@ -96,6 +96,12 @@ struct trace_decoder_context {
   // The first code-object disassembly/lookup error encountered during decode
   // (shared with WaveAnalysis's classifier).
   std::optional<std::string>& code_object_decode_error;
+  // First out-of-range ISA lookup (!obj->contains(pc.address)). Benign when it
+  // is only speculative stitcher lookahead past the final instruction of .text,
+  // but promoted to code_object_decode_error if stitching failed to attribute
+  // executed records (STITCH_INCOMPLETE or a non-CONTEXT {0, 0} wave record).
+  std::optional<std::string> out_of_range_isa_error;
+  bool saw_unattributed_non_context_record = false;
   // Distinct non-NONE decoder INFO notifications in first-seen order.
   std::vector<rocprofiler_thread_trace_decoder_info_t> decoder_infos;
 
@@ -154,11 +160,17 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
     return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT;
   }
   // The stitcher speculatively probes `line->next` after every instruction,
-  // including the final `s_endpgm` at the end of `.text`. Return an error to
-  // the stitcher without failing the trace unless an actual executed wave
-  // record references an out-of-range PC (checked in RECORD_WAVE and analysis).
-  if (!obj->contains(pc.address))
+  // including the final `s_endpgm` at the end of `.text`. Record the first
+  // miss as pending and return an error to the stitcher; run_trace promotes it
+  // to a fatal error if stitching was incomplete or left non-CONTEXT records
+  // unattributed, and RECORD_WAVE independently validates every executed PC.
+  if (!obj->contains(pc.address)) {
+    if (!ctx.out_of_range_isa_error) {
+      auto err = obj->try_size_at(pc.address);
+      if (!err) ctx.out_of_range_isa_error = llvm::toString(err.takeError());
+    }
     return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT;
+  }
   auto text_size = obj->try_copy_text_at(
       pc.address, llvm::MutableArrayRef<char>(isa_instruction, *isa_size));
   if (!text_size) {
@@ -220,6 +232,10 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
               ctx.unresolved_raw_pc_addr = pc.address;
               break;
             }
+            if (wave.instructions_array[j].category !=
+                ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT) {
+              ctx.saw_unattributed_non_context_record = true;
+            }
             continue;
           }
           if (pc.code_object_id != last_co_id) {
@@ -230,10 +246,10 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
             }
             last_co_id = pc.code_object_id;
           }
-          if (!last_obj->contains(pc.address)) {
-            auto err = last_obj->try_size_at(pc.address);
-            if (!err)
-              ctx.code_object_decode_error = llvm::toString(err.takeError());
+          auto inst_size = last_obj->try_size_at(pc.address);
+          if (!inst_size) {
+            ctx.code_object_decode_error =
+                llvm::toString(inst_size.takeError());
             break;
           }
         }
@@ -533,10 +549,18 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
   }
   auto result = std::move(analysis).finish();
   // Found during the decode, so they precede any verdict on the trace.
+  bool has_stitch_incomplete = false;
   for (auto info : decoder_ctx.decoder_infos) {
+    if (info == ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE)
+      has_stitch_incomplete = true;
     const char* msg = rocprof_trace_decoder_get_info_string(info);
     writef(summary.diagnostics, "WARNING: {}: {}\n", att_path.path,
            msg ? msg : "Unknown info parameter.");
+  }
+  if (!code_object_decode_error && decoder_ctx.out_of_range_isa_error &&
+      (has_stitch_incomplete ||
+       decoder_ctx.saw_unattributed_non_context_record)) {
+    code_object_decode_error = *decoder_ctx.out_of_range_isa_error;
   }
   for (const auto& diagnostic : result.diagnostics)
     std::visit(DiagnosticWriter{summary.diagnostics}, diagnostic);

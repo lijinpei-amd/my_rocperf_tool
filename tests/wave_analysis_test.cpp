@@ -921,7 +921,9 @@ TEST(WaveAnalysisTest,
   EXPECT_EQ(diag->stall, 0u);
 
   // Unsigned totals clamp negative duration to 0 instead of wrapping to
-  // UINT64_MAX - 3: pass 0 barrier adds 0, pass 1 barrier adds 6.
+  // UINT64_MAX - 3, and idle uses the clamped 0 duration when advancing
+  // last_time: pass 0 barrier (time=0, clamped dur=0) -> branch at 10 gets 10
+  // idle cycles (not 14); wave totals are 14 duration + 20 idle = 34 cycles.
   ASSERT_TRUE(result.inst_profile.has_value());
   auto groups = std::move(*result.inst_profile).groups();
   ASSERT_EQ(groups.size(), 1u);
@@ -929,17 +931,24 @@ TEST(WaveAnalysisTest,
   EXPECT_EQ(groups[0].rows[0].pc.address, kBarrierPc);
   EXPECT_EQ(groups[0].rows[0].sums.n, 2u);
   EXPECT_EQ(groups[0].rows[0].sums.dur, 6u);
+  EXPECT_EQ(groups[0].rows[0].sums.idle, 6u);
   EXPECT_EQ(groups[0].rows[1].pc.address, kLoopBranch);
   EXPECT_EQ(groups[0].rows[1].sums.dur, 8u);
+  EXPECT_EQ(groups[0].rows[1].sums.idle, 14u);
+  EXPECT_DOUBLE_EQ(groups[0].summary.avg_dur, 14.0);
+  EXPECT_DOUBLE_EQ(groups[0].summary.avg_idle, 20.0);
 
-  // Loop detection and LoopProfile also clamp negative duration to 0 (total
-  // loop duration = 0 + 4 + 6 + 4 = 14).
+  // Loop detection and LoopProfile also clamp negative duration to 0 for both
+  // duration and idle (14 duration + 20 idle = 34 cycles).
   ASSERT_EQ(result.wave_loops.size(), 1u);
   ASSERT_EQ(result.wave_loops[0].loops.size(), 1u);
   EXPECT_EQ(result.wave_loops[0].loops[0].stats.total_duration, 14u);
+  EXPECT_EQ(result.wave_loops[0].loops[0].stats.total_idle, 20u);
   auto body = list_body(kLoop, table.kinds);
   auto metrics = loop_metrics(result, body);
   EXPECT_EQ(row_at(metrics, kBarrierPc).dur, 6u);
+  EXPECT_EQ(row_at(metrics, kBarrierPc).idle, 6u);
+  EXPECT_EQ(row_at(metrics, kLoopBranch).idle, 14u);
 }
 
 }  // namespace

@@ -1,6 +1,7 @@
 #include "my_rocperf_tool/loop_detection.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "trace_decoder_types.h"
 
 #include <algorithm>
@@ -8,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace my_rocperf_tool {
 
@@ -46,6 +49,59 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
   }
 
   if (loop_map.empty()) return result;
+
+  // When two or more discovered loops share the same header (code_object_id,
+  // target_addr), determine dynamic nesting: record (inner, outer) whenever
+  // inner's closing branch executes without taking its back-edge and execution
+  // then reaches outer's closing branch before returning to the shared header.
+  // This distinguishes an inner closing branch laid out after an outer closing
+  // branch from an outer back-edge re-entering a shared header after an inner
+  // early exit.
+  using HeaderKey = std::pair<uint64_t, uint64_t>;
+  llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 2>> edges_by_header;
+  bool has_shared_header = false;
+  for (const auto& [edge, _] : loop_map) {
+    auto& list = edges_by_header[{edge.code_object_id, edge.target_addr}];
+    list.push_back(edge);
+    if (list.size() > 1) has_shared_header = true;
+  }
+  std::vector<std::pair<BackEdge, BackEdge>> exits_into;
+  auto is_exits_into = [&exits_into](const BackEdge& inner,
+                                     const BackEdge& outer) {
+    return std::find(exits_into.begin(), exits_into.end(),
+                     std::pair{inner, outer}) != exits_into.end();
+  };
+  if (has_shared_header) {
+    llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 4>> seen_exit;
+    for (size_t i = 0; i < wave.instructions_size; i++) {
+      const auto& inst = wave.instructions_array[i];
+      if (is_null_pc(inst)) {
+        seen_exit.clear();
+        continue;
+      }
+      HeaderKey pc_key{inst.pc.code_object_id, inst.pc.address};
+      if (auto it = seen_exit.find(pc_key); it != seen_exit.end())
+        it->second.clear();
+
+      auto taken = back_edge_at(i);
+      for (const auto& [header, edges] : edges_by_header) {
+        if (edges.size() < 2 || header.first != inst.pc.code_object_id)
+          continue;
+        for (const auto& edge : edges) {
+          if (inst.pc.address != edge.source_addr) continue;
+          auto& exited = seen_exit[header];
+          for (const auto& prev_edge : exited) {
+            if (!(prev_edge == edge) && !is_exits_into(prev_edge, edge))
+              exits_into.emplace_back(prev_edge, edge);
+          }
+          if (!(taken && *taken == edge) &&
+              std::find(exited.begin(), exited.end(), edge) == exited.end()) {
+            exited.push_back(edge);
+          }
+        }
+      }
+    }
+  }
 
   // The pass in progress through each loop's body, plus boundary tracking so
   // re-entered inner loops flush each invocation's final pass without
@@ -100,14 +156,17 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
 
       // If an earlier exit bypassed the closing branch, re-entering the loop
       // header from outside closes that pending pass before counting the new
-      // header execution. Another loop's taken back-edge jumping to a shared
-      // header (such as an inner closing branch placed after the outer closing
-      // branch) does not complete this loop's pass.
-      const bool from_other_back_edge =
-          prev_taken_back_edge && !(*prev_taken_back_edge == edge);
-      if (!active.prev_in_body && !from_other_back_edge &&
-          inst.pc.address == edge.target_addr &&
-          active.stats.total_inst_count > 0) {
+      // header execution. Suppress this flush when the jump came from an inner
+      // loop's back-edge laid out after this loop's closing branch, and flush
+      // an inner loop when its enclosing shared-header outer back-edge fires.
+      const bool from_inner_back_edge =
+          prev_taken_back_edge && is_exits_into(*prev_taken_back_edge, edge);
+      const bool from_outer_back_edge =
+          prev_taken_back_edge && is_exits_into(edge, *prev_taken_back_edge);
+      if (inst.pc.address == edge.target_addr &&
+          active.stats.total_inst_count > 0 &&
+          ((!active.prev_in_body && !from_inner_back_edge) ||
+           from_outer_back_edge)) {
         flush(edge, active.stats);
       }
 
