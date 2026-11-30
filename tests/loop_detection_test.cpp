@@ -393,5 +393,63 @@ TEST(DetectLoopsTest, TakenBranchBeforeNullPcPlaceholderIsUnknownTarget) {
   }
 }
 
+// Nested loops sharing the same header (0x100): a {0, 0} gap right after the
+// inner closing branch (0x104) must close only the inner pass without falsely
+// adding an extra pass to the enclosing outer loop (0x108).
+TEST(DetectLoopsTest, NullGapAfterInnerBranchPreservesSharedHeaderOuterPasses) {
+  constexpr uint64_t kSharedHeader = 0x100;
+  constexpr uint64_t kInnerBranch = 0x104;
+  constexpr uint64_t kOuterBranch = 0x108;
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kSharedHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kSharedHeader};
+
+  for (bool with_gap : {false, true}) {
+    SCOPED_TRACE(with_gap ? "with_gap" : "without_gap");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto push = [&](uint64_t addr,
+                    rocprofiler_thread_trace_decoder_inst_category_t cat,
+                    uint64_t code_obj = kCodeObject) {
+      rocprofiler_thread_trace_decoder_inst_t inst{};
+      inst.pc = {addr, code_obj};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+      inst.duration = kDuration;
+      insts.push_back(inst);
+    };
+
+    for (int outer = 0; outer < 2; ++outer) {
+      for (int inner = 0; inner < 3; ++inner) {
+        push(kSharedHeader, kSalu);
+        push(kInnerBranch, inner == 2 ? kNext : kJump);
+        if (outer == 1 && inner == 0 && with_gap) push(0, kSalu, 0);
+      }
+      push(kOuterBranch, outer == 1 ? kNext : kJump);
+    }
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave);
+    ASSERT_EQ(info.loops.size(), 2u);
+    const DetectedLoop* inner_loop = nullptr;
+    const DetectedLoop* outer_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner_loop = &loop;
+      if (loop.back_edge == kOuter) outer_loop = &loop;
+    }
+    ASSERT_NE(inner_loop, nullptr);
+    ASSERT_NE(outer_loop, nullptr);
+
+    EXPECT_EQ(inner_loop->stats.iteration_count, 6u);
+    EXPECT_EQ(inner_loop->stats.total_inst_count, 12u);
+    EXPECT_EQ(inner_loop->stats.total_duration, 48u);
+
+    EXPECT_EQ(outer_loop->stats.iteration_count, 2u);
+    EXPECT_EQ(outer_loop->stats.total_inst_count, 14u);
+    EXPECT_EQ(outer_loop->stats.total_duration, 56u);
+  }
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool

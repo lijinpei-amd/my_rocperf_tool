@@ -748,6 +748,95 @@ TEST(WaveAnalysisTest,
   EXPECT_EQ(groups[0].rows[1].sums.dur, 4u);
 }
 
+TEST(WaveAnalysisTest,
+     BarrierCoalescingRequiresMatchingAddressAndCodeObjectId) {
+  constexpr uint64_t kAddrA = 0x100;
+  constexpr uint64_t kAddrB = 0x104;
+  constexpr uint64_t kObj1 = 1;
+  constexpr uint64_t kObj2 = 2;
+
+  auto run_pair = [](rocprofiler_thread_trace_decoder_pc_t first_pc,
+                     rocprofiler_thread_trace_decoder_pc_t second_pc) {
+    rocprofiler_thread_trace_decoder_inst_t insts[2]{};
+    insts[0].pc = first_pc;
+    insts[0].category = kMessage;
+    insts[0].time = 0;
+    insts[0].duration = 4;
+    insts[1].pc = second_pc;
+    insts[1].category = kImmed;
+    insts[1].time = 4;
+    insts[1].duration = 4;
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts;
+    wave.instructions_size = 2;
+
+    WaveAnalysisOptions options;
+    options.detect_loops = false;
+    options.inst_profile = InstProfileKind::Static;
+    options.aggregate = AggregateScope::All;
+    WaveAnalysis analysis(
+        options, [first_pc](const rocprofiler_thread_trace_decoder_pc_t& pc) {
+          return pc.address == first_pc.address &&
+                         pc.code_object_id == first_pc.code_object_id
+                     ? kBarrierKind
+                     : InstKind{};
+        });
+    analysis.add_wave(wave);
+    return std::move(analysis).finish();
+  };
+
+  // Same code object, different addresses -> must stay separate.
+  {
+    auto res = run_pair({kAddrA, kObj1}, {kAddrB, kObj1});
+    EXPECT_EQ(res.counts.insts, 2u);
+    ASSERT_TRUE(res.inst_profile.has_value());
+    auto groups = std::move(*res.inst_profile).groups();
+    ASSERT_EQ(groups.size(), 1u);
+    ASSERT_EQ(groups[0].rows.size(), 2u);
+    EXPECT_EQ(groups[0].rows[0].pc.code_object_id, kObj1);
+    EXPECT_EQ(groups[0].rows[0].pc.address, kAddrA);
+    EXPECT_EQ(groups[0].rows[0].sums.n, 1u);
+    EXPECT_EQ(groups[0].rows[0].sums.dur, 4u);
+    EXPECT_EQ(groups[0].rows[1].pc.code_object_id, kObj1);
+    EXPECT_EQ(groups[0].rows[1].pc.address, kAddrB);
+    EXPECT_EQ(groups[0].rows[1].sums.n, 1u);
+    EXPECT_EQ(groups[0].rows[1].sums.dur, 4u);
+  }
+
+  // Same address, different nonzero code objects -> must stay separate.
+  {
+    auto res = run_pair({kAddrA, kObj1}, {kAddrA, kObj2});
+    EXPECT_EQ(res.counts.insts, 2u);
+    ASSERT_TRUE(res.inst_profile.has_value());
+    auto groups = std::move(*res.inst_profile).groups();
+    ASSERT_EQ(groups.size(), 1u);
+    ASSERT_EQ(groups[0].rows.size(), 2u);
+    EXPECT_EQ(groups[0].rows[0].pc.code_object_id, kObj1);
+    EXPECT_EQ(groups[0].rows[0].pc.address, kAddrA);
+    EXPECT_EQ(groups[0].rows[0].sums.n, 1u);
+    EXPECT_EQ(groups[0].rows[0].sums.dur, 4u);
+    EXPECT_EQ(groups[0].rows[1].pc.code_object_id, kObj2);
+    EXPECT_EQ(groups[0].rows[1].pc.address, kAddrA);
+    EXPECT_EQ(groups[0].rows[1].sums.n, 1u);
+    EXPECT_EQ(groups[0].rows[1].sums.dur, 4u);
+  }
+
+  // Positive control: matching PC merges into one 8-cycle record.
+  {
+    auto res = run_pair({kAddrA, kObj1}, {kAddrA, kObj1});
+    EXPECT_EQ(res.counts.insts, 1u);
+    ASSERT_TRUE(res.inst_profile.has_value());
+    auto groups = std::move(*res.inst_profile).groups();
+    ASSERT_EQ(groups.size(), 1u);
+    ASSERT_EQ(groups[0].rows.size(), 1u);
+    EXPECT_EQ(groups[0].rows[0].pc.code_object_id, kObj1);
+    EXPECT_EQ(groups[0].rows[0].pc.address, kAddrA);
+    EXPECT_EQ(groups[0].rows[0].sums.n, 1u);
+    EXPECT_EQ(groups[0].rows[0].sums.dur, 8u);
+  }
+}
+
 TEST(WaveAnalysisTest, SamePcBranchesCoexistWithBarrierPairAndNullPc) {
   constexpr uint64_t kBarrierPc = 0xf0;
   constexpr uint64_t kSelfBranchPc = 0x100;

@@ -69,7 +69,13 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
   for (size_t i = 0; i < wave.instructions_size; i++) {
     const auto& inst = wave.instructions_array[i];
     if (is_null_pc(inst)) {
-      for (auto& [_, active] : active_iters) active.prev_in_body = false;
+      // Only a loop whose immediately preceding attributed record was its own
+      // closing branch can resume at its header across an unstitched {0, 0}
+      // gap; keep enclosing/mid-body loops' prev_in_body intact so a gap inside
+      // an inner loop does not flush a shared-header enclosing loop.
+      for (auto& [_, active] : active_iters) {
+        if (active.prev_at_closing_branch) active.prev_in_body = false;
+      }
       continue;
     }
 
