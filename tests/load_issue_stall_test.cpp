@@ -3611,6 +3611,56 @@ TEST_F(
             << res.out;
       }
     }
+
+    // (q) Even when every instruction after gfx9 s_barrier is IMMED (s_waitcnt
+    //     + 8 s_nops + s_endpgm, no SALU anchor), a complete wave's terminal
+    //     s_endpgm distinguishes single-message from paired s_barrier.
+    {
+      struct AllImmedSvc : ICodeServicer {
+        std::vector<std::string> code;
+        assemblyLine GetInstruction(pcinfo_t pc, int gfx) override {
+          assemblyLine r;
+          r.addr = pc;
+          r.line = code.at(pc.address / 4);
+          r.cat = Trie::inst_type(r.line, gfx);
+          r.next = {pc.address + 4, pc.code_object_id};
+          return r;
+        }
+      };
+      auto svc = std::make_shared<AllImmedSvc>();
+      svc->code.push_back("s_barrier");
+      svc->code.push_back("s_waitcnt vmcnt(0)");
+      for (int k = 0; k < 8; ++k) svc->code.push_back("s_nop 0");
+      svc->code.push_back("s_endpgm");
+      auto noop_cb = [](rocprofiler_thread_trace_decoder_record_type_t, void*,
+                        uint64_t, void*) {
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      };
+      for (bool paired : {false, true}) {
+        SCOPED_TRACE(paired ? "all-immed-paired" : "all-immed-single");
+        Stitcher stitcher(svc, noop_cb, nullptr);
+        stitcher.setgfxip(9);
+        WaveDataInternal w(0, 0, 0, 0, {0, 1}, false);
+        w.bIsComplete = true;
+        w.instructions.emplace_back(4, WaveInstCategory::MSG, 4, 0);
+        if (paired) {
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 8, 8);
+          w.instructions.emplace_back(16, WaveInstCategory::IMMED, 8, 8);
+        } else {
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 16, 16);
+        }
+        int64_t t = 24;
+        for (int k = 0; k < 8; ++k, t += 4)
+          w.instructions.emplace_back(t, WaveInstCategory::IMMED, 4, 4);
+        w.instructions.emplace_back(t, WaveInstCategory::IMMED, 12, 12);
+        w.end_time = t + 12;
+        stitcher.stitch(w);
+        ASSERT_EQ(w.instructions.size(), paired ? 12u : 11u);
+        EXPECT_EQ(w.instructions[0].pc.address, 0x0u);
+        EXPECT_EQ(w.instructions[1].pc.address, paired ? 0x0u : 0x4u);
+        EXPECT_EQ(w.instructions.back().pc.address, 0x28u);
+      }
+    }
   }
 
   // 9. Gfx9 record swap must not swap across an explicitly anchored next record

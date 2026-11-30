@@ -424,7 +424,10 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
             while (la && is_skipped_category(la->cat)) la = gfx9_next_code(la, false);
             if (idx >= insts.size() || insts.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
             {
-                result = true;
+                if (idx < insts.size() && insts.at(idx).category == WaveInstCategory::WAVE_NOT_FINISHED)
+                    result = true;
+                else
+                    result = !wave.bIsComplete || !la;
                 have_result = true;
             }
             else if (!la)
@@ -644,7 +647,7 @@ inline bool is_indirect_transfer_line(const assemblyLinePtr& cur, int inst2cat)
         {
             after_barrier = nullptr;
         }
-        if (after_barrier &&
+        if (static_cast<size_t>(next_idx + 1) < insts.size() && after_barrier &&
             (after_barrier->cat == InstCategory::IMMED ||
              after_barrier->cat == InstCategory::GFX9_BARRIER))
         {
