@@ -90,6 +90,9 @@ struct trace_decoder_context {
   WaveAnalysis& analysis;
   // The first code object id the decoder asked about that the run lacks.
   std::optional<uint64_t> unknown_code_object_id;
+  // The first raw address (code_object_id == 0) that could not be mapped to a
+  // code object (from an ISA query or a nonzero raw-PC wave record).
+  std::optional<uint64_t> unresolved_raw_pc_addr;
   // Distinct non-NONE decoder INFO notifications in first-seen order.
   std::vector<rocprofiler_thread_trace_decoder_info_t> decoder_infos;
 
@@ -128,9 +131,14 @@ uint64_t att_decoder_se_data_callback(uint8_t** buffer, uint64_t* buffer_size,
 rocprofiler_thread_trace_decoder_status_t att_decoder_isa_callback(
     char* isa_instruction, uint64_t* isa_memory_size, uint64_t* isa_size,
     rocprofiler_thread_trace_decoder_pc_t pc, void* userdata) {
-  if (pc.code_object_id == 0)
-    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT;
   auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
+  if (pc.code_object_id == 0) {
+    // The decoder uses code_object_id == 0 for an absolute address it could
+    // not map to any code object. Record it so run_trace fails this trace even
+    // if the stitcher catches the error and finishes parsing.
+    if (!ctx.unresolved_raw_pc_addr) ctx.unresolved_raw_pc_addr = pc.address;
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT;
+  }
   const auto* obj = ctx.disas.find_code_object(pc.code_object_id);
   if (!obj) {
     // The decoder takes an error as "cannot stitch this PC" and decodes on,
@@ -162,11 +170,25 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
     default:
       break;
     case ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE: {
+      // Once an unresolved raw PC has occurred, keep subsequent waves out of
+      // WaveAnalysis (which assumes non-null wave records are attributed) while
+      // still capturing RECORD_INFO warnings for the trace.
+      if (ctx.unresolved_raw_pc_addr || !trace_events || trace_size == 0) break;
       const auto* waves =
           static_cast<const rocprofiler_thread_trace_decoder_wave_t*>(
               trace_events);
-      for (size_t wave_n = 0; wave_n < trace_size; wave_n++)
-        ctx.analysis.add_wave(waves[wave_n]);
+      for (size_t wave_n = 0; wave_n < trace_size; wave_n++) {
+        const auto& wave = waves[wave_n];
+        for (uint64_t j = 0; j < wave.instructions_size; ++j) {
+          const auto& pc = wave.instructions_array[j].pc;
+          if (pc.code_object_id == 0 && pc.address != 0) {
+            ctx.unresolved_raw_pc_addr = pc.address;
+            break;
+          }
+        }
+        if (ctx.unresolved_raw_pc_addr) break;
+        ctx.analysis.add_wave(wave);
+      }
       break;
     }
     case ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO: {
@@ -319,6 +341,7 @@ struct TraceSummary {
     Unreadable,          // the .att could not be read
     CodeObjectLoad,      // a code object of its run could not be loaded
     UnknownCodeObject,   // it names a code object its run lacks
+    UnresolvedRawPc,     // it names a raw PC (code_object_id == 0)
     DecoderError,        // rocprof_trace_decoder_parse_data returned an error
     DurationBelowStall,  // rejected by --verify_trace_duration=error
   };
@@ -420,16 +443,20 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
   for (const auto& diagnostic : result.diagnostics)
     std::visit(DiagnosticWriter{summary.diagnostics}, diagnostic);
 
-  // Checked before parse_res: a missing code object is the more specific root
-  // cause whether the decoder survived the ISA callback error or propagated it
-  // out as a parse failure.
+  // Emit all callback and parser failure causes so combined failures never
+  // drop either diagnostic. A non-success parser return is categorized once
+  // under DecoderError; missing-object and unresolved-raw-PC categories cover
+  // traces where the parser itself returned success.
   if (decoder_ctx.unknown_code_object_id) {
     writef(summary.diagnostics,
            "error: {}: names code object id {}, which its run does not "
            "have\n",
            att_path.path, *decoder_ctx.unknown_code_object_id);
-    summary.failure = TraceSummary::Failure::UnknownCodeObject;
-    return false;
+  }
+  if (decoder_ctx.unresolved_raw_pc_addr) {
+    writef(summary.diagnostics,
+           "error: {}: names unresolved raw PC 0x{:x} (code object id 0)\n",
+           att_path.path, *decoder_ctx.unresolved_raw_pc_addr);
   }
   if (parse_res != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS) {
     const char* status_str = rocprof_trace_decoder_get_status_string(parse_res);
@@ -438,6 +465,14 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
            status_str ? status_str : "STATUS_UNKNOWN",
            static_cast<int>(parse_res));
     summary.failure = TraceSummary::Failure::DecoderError;
+    return false;
+  }
+  if (decoder_ctx.unknown_code_object_id) {
+    summary.failure = TraceSummary::Failure::UnknownCodeObject;
+    return false;
+  }
+  if (decoder_ctx.unresolved_raw_pc_addr) {
+    summary.failure = TraceSummary::Failure::UnresolvedRawPc;
     return false;
   }
 
@@ -657,6 +692,8 @@ int run_cli(const std::string& att_output_dir_path, ReportConfig cfg,
 
   if (next_serial < n_traces) {
     PHASE_TIMER("parallel decode");
+    if (run_options.on_parallel_start)
+      run_options.on_parallel_start(next_serial);
     std::atomic<size_t> next{next_serial};
     auto worker_loop = [&](DisasByPrefix& by_prefix) {
       while (true) {
@@ -700,7 +737,7 @@ int run_cli(const std::string& att_output_dir_path, ReportConfig cfg,
     uint64_t no_wave_traces = 0, filtered_only_traces = 0;
     uint64_t unreadable_traces = 0, rejected_traces = 0;
     uint64_t code_object_load_traces = 0, unknown_code_object_traces = 0;
-    uint64_t decoder_error_traces = 0;
+    uint64_t unresolved_raw_pc_traces = 0, decoder_error_traces = 0;
     // A dispatch is loop-free only if some SE decoded waves, none found a
     // loop, and no SE failed; per-SE slots would otherwise report the same
     // dispatch repeatedly, including dispatches whose loops all landed in
@@ -726,6 +763,9 @@ int run_cli(const std::string& att_output_dir_path, ReportConfig cfg,
           break;
         case TraceSummary::Failure::UnknownCodeObject:
           unknown_code_object_traces++;
+          break;
+        case TraceSummary::Failure::UnresolvedRawPc:
+          unresolved_raw_pc_traces++;
           break;
         case TraceSummary::Failure::DecoderError:
           decoder_error_traces++;
@@ -756,6 +796,7 @@ int run_cli(const std::string& att_output_dir_path, ReportConfig cfg,
     }
     const uint64_t failed_traces = unreadable_traces + code_object_load_traces +
                                    unknown_code_object_traces +
+                                   unresolved_raw_pc_traces +
                                    decoder_error_traces + rejected_traces;
     const uint64_t n_reported = n_traces - failed_traces;
 
@@ -782,6 +823,10 @@ int run_cli(const std::string& att_output_dir_path, ReportConfig cfg,
              "[summary] {} of {} trace(s) name a code object their run "
              "does not have\n",
              unknown_code_object_traces, n_traces);
+    if (unresolved_raw_pc_traces)
+      writef(summary_out,
+             "[summary] {} of {} trace(s) referenced an unresolved raw PC\n",
+             unresolved_raw_pc_traces, n_traces);
     if (decoder_error_traces)
       writef(summary_out, "[summary] {} of {} trace(s) failed to decode\n",
              decoder_error_traces, n_traces);

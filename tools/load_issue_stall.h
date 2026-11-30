@@ -5,6 +5,7 @@
 
 #include "trace_decoder_api.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -32,6 +33,10 @@ struct CliRunOptions {
   std::function<void(std::string_view)> stdout_sink;
   std::function<void(std::string_view)> stderr_sink;
   std::function<void()> flush_stdout;
+  // Optional observer called once on the main thread right before the parallel
+  // decode phase starts, with the first trace index handed to it. Not called
+  // when every trace completes during serial warmup.
+  std::function<void(size_t)> on_parallel_start;
 };
 
 // `cfg` lacks only show_prefix, which run_cli sets from the directory.

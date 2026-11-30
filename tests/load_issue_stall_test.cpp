@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -164,6 +165,33 @@ TEST_F(LoadIssueStallTest, TriggersDecoderClassifierInitPredicate) {
   EXPECT_TRUE(triggers_decoder_classifier_init(obj->text_at(kAddrSEndpgm)));
 }
 
+struct HandoffRecorder {
+  std::thread::id main_tid = std::this_thread::get_id();
+  std::mutex mu;
+  size_t handoff_calls = 0;
+  std::optional<size_t> first_parallel_index;
+  std::vector<std::string> completed_before_handoff;
+  std::vector<std::string> completed_tags;
+  bool all_serial_on_main = true;
+
+  void attach(CliRunOptions& opts) {
+    opts.on_parallel_start = [this](size_t first_idx) {
+      std::lock_guard<std::mutex> lk(mu);
+      handoff_calls++;
+      first_parallel_index = first_idx;
+      completed_before_handoff = completed_tags;
+      if (std::this_thread::get_id() != main_tid) all_serial_on_main = false;
+    };
+  }
+
+  void record_decode_done(const std::string& tag) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!first_parallel_index && std::this_thread::get_id() != main_tid)
+      all_serial_on_main = false;
+    completed_tags.push_back(tag);
+  }
+};
+
 TEST_F(LoadIssueStallTest, WarmupDoesNotStartParallelOnEmptyFirstTrace) {
   add_code_object("run", 1);
   add_trace("run", 0, 1, "");   // empty
@@ -173,36 +201,15 @@ TEST_F(LoadIssueStallTest, WarmupDoesNotStartParallelOnEmptyFirstTrace) {
   add_trace("run", 4, 1, "4");
   add_trace("run", 5, 1, "5");
 
-  const auto main_tid = std::this_thread::get_id();
-  std::mutex mu;
-  std::condition_variable cv;
-  int active = 0;
-  int max_active = 0;
-  bool warmup_ran_on_main = true;
-  bool warmup_overlapped = false;
-
+  HandoffRecorder handoff;
   CliRunOptions run_opts;
   run_opts.jobs = 4;
+  handoff.attach(run_opts);
   run_opts.decode_fn = [&](rocprof_trace_decoder_se_data_callback_t se_cb,
                            rocprof_trace_decoder_trace_callback_t trace_cb,
                            rocprof_trace_decoder_isa_callback_t isa_cb,
                            void* userdata) {
     const std::string tag = read_se_bytes(se_cb, userdata);
-    const bool is_warmup = tag.empty() || tag == "1";
-    {
-      std::unique_lock<std::mutex> lk(mu);
-      active++;
-      max_active = std::max(max_active, active);
-      if (is_warmup) {
-        if (std::this_thread::get_id() != main_tid) warmup_ran_on_main = false;
-        if (active != 1) warmup_overlapped = true;
-      } else {
-        cv.notify_all();
-        cv.wait_for(lk, std::chrono::seconds(2),
-                    [&] { return max_active >= 2; });
-      }
-    }
-
     if (!tag.empty()) {
       EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
                 ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
@@ -211,19 +218,17 @@ TEST_F(LoadIssueStallTest, WarmupDoesNotStartParallelOnEmptyFirstTrace) {
       auto w = wb.wave();
       trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
     }
-
-    {
-      std::lock_guard<std::mutex> lk(mu);
-      active--;
-    }
+    handoff.record_decode_done(tag);
     return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
   };
 
   auto res = invoke(static_json_config(), static_inst_options(), run_opts);
   EXPECT_EQ(res.exit_code, 0);
-  EXPECT_TRUE(warmup_ran_on_main);
-  EXPECT_FALSE(warmup_overlapped);
-  EXPECT_GE(max_active, 2);
+  EXPECT_TRUE(handoff.all_serial_on_main);
+  EXPECT_EQ(handoff.handoff_calls, 1u);
+  EXPECT_EQ(handoff.first_parallel_index, std::optional<size_t>(2));
+  EXPECT_EQ(handoff.completed_before_handoff,
+            (std::vector<std::string>{"", "1"}));
   EXPECT_NE(res.err.find("[summary] 6 trace(s), 5 waves, 5 instructions"),
             std::string::npos)
       << res.err;
@@ -242,36 +247,15 @@ TEST_F(LoadIssueStallTest,
   add_trace("run", 4, 1, "p4");
   add_trace("run", 5, 1, "p5");
 
-  const auto main_tid = std::this_thread::get_id();
-  std::mutex mu;
-  std::condition_variable cv;
-  int active = 0;
-  int max_active = 0;
-  bool warmup_ran_on_main = true;
-  bool warmup_overlapped = false;
-
+  HandoffRecorder handoff;
   CliRunOptions run_opts;
   run_opts.jobs = 4;
+  handoff.attach(run_opts);
   run_opts.decode_fn = [&](rocprof_trace_decoder_se_data_callback_t se_cb,
                            rocprof_trace_decoder_trace_callback_t trace_cb,
                            rocprof_trace_decoder_isa_callback_t isa_cb,
                            void* userdata) {
     const std::string tag = read_se_bytes(se_cb, userdata);
-    const bool is_warmup = (tag == "vb" || tag == "init");
-    {
-      std::unique_lock<std::mutex> lk(mu);
-      active++;
-      max_active = std::max(max_active, active);
-      if (is_warmup) {
-        if (std::this_thread::get_id() != main_tid) warmup_ran_on_main = false;
-        if (active != 1) warmup_overlapped = true;
-      } else {
-        cv.notify_all();
-        cv.wait_for(lk, std::chrono::seconds(2),
-                    [&] { return max_active >= 2; });
-      }
-    }
-
     WaveBuilder wb;
     if (tag == "vb") {
       EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrVNop)),
@@ -290,19 +274,17 @@ TEST_F(LoadIssueStallTest,
     }
     auto w = wb.wave();
     trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
-
-    {
-      std::lock_guard<std::mutex> lk(mu);
-      active--;
-    }
+    handoff.record_decode_done(tag);
     return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
   };
 
   auto res = invoke(static_json_config(), static_inst_options(), run_opts);
   EXPECT_EQ(res.exit_code, 0);
-  EXPECT_TRUE(warmup_ran_on_main);
-  EXPECT_FALSE(warmup_overlapped);
-  EXPECT_GE(max_active, 2);
+  EXPECT_TRUE(handoff.all_serial_on_main);
+  EXPECT_EQ(handoff.handoff_calls, 1u);
+  EXPECT_EQ(handoff.first_parallel_index, std::optional<size_t>(2));
+  EXPECT_EQ(handoff.completed_before_handoff,
+            (std::vector<std::string>{"vb", "init"}));
   EXPECT_NE(res.err.find("[summary] 6 trace(s), 6 waves, 8 instructions"),
             std::string::npos)
       << res.err;
@@ -312,48 +294,25 @@ TEST_F(LoadIssueStallTest, WarmupDoesNotStartParallelOnFailedOrRetrylessTrace) {
   add_code_object("run", 1);
   add_trace("run", 0, 1, "dec_err");
   add_trace("run", 1, 1, "unknown_co");
-  add_trace("run", 2, 1, "dur_fail");
-  add_trace("run", 3, 1, "small_buf");  // OUT_OF_RESOURCES without retry
-  add_trace("run", 4, 1, "init_retry");
-  add_trace("run", 5, 1, "p5");
+  add_trace("run", 2, 1, "raw_pc");
+  add_trace("run", 3, 1, "dur_fail");
+  add_trace("run", 4, 1, "small_buf");  // OUT_OF_RESOURCES without retry
+  add_trace("run", 5, 1, "init_retry");
   add_trace("run", 6, 1, "p6");
   add_trace("run", 7, 1, "p7");
+  add_trace("run", 8, 1, "p8");
 
-  const auto main_tid = std::this_thread::get_id();
-  std::mutex mu;
-  std::condition_variable cv;
-  int active = 0;
-  int max_active = 0;
-  bool warmup_ran_on_main = true;
-  bool warmup_overlapped = false;
-
+  HandoffRecorder handoff;
   CliRunOptions run_opts;
   run_opts.jobs = 4;
+  handoff.attach(run_opts);
   run_opts.decode_fn = [&](rocprof_trace_decoder_se_data_callback_t se_cb,
                            rocprof_trace_decoder_trace_callback_t trace_cb,
                            rocprof_trace_decoder_isa_callback_t isa_cb,
                            void* userdata) {
     const std::string tag = read_se_bytes(se_cb, userdata);
-    const bool is_warmup =
-        (tag == "dec_err" || tag == "unknown_co" || tag == "dur_fail" ||
-         tag == "small_buf" || tag == "init_retry");
-    {
-      std::unique_lock<std::mutex> lk(mu);
-      active++;
-      max_active = std::max(max_active, active);
-      if (is_warmup) {
-        if (std::this_thread::get_id() != main_tid) warmup_ran_on_main = false;
-        if (active != 1) warmup_overlapped = true;
-      } else {
-        cv.notify_all();
-        cv.wait_for(lk, std::chrono::seconds(2),
-                    [&] { return max_active >= 2; });
-      }
-    }
-
     auto finish = [&](rocprofiler_thread_trace_decoder_status_t st) {
-      std::lock_guard<std::mutex> lk(mu);
-      active--;
+      handoff.record_decode_done(tag);
       return st;
     };
 
@@ -367,6 +326,13 @@ TEST_F(LoadIssueStallTest, WarmupDoesNotStartParallelOnFailedOrRetrylessTrace) {
     }
     if (tag == "unknown_co") {
       EXPECT_EQ(query_isa(isa_cb, userdata, {kAddrSEndpgm, 99}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      return finish(ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    }
+    if (tag == "raw_pc") {
+      EXPECT_EQ(query_isa(isa_cb, userdata, {0x4000, 0}),
                 ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
       EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
                 ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
@@ -408,23 +374,122 @@ TEST_F(LoadIssueStallTest, WarmupDoesNotStartParallelOnFailedOrRetrylessTrace) {
   opts.duration_check = DurationCheck::Error;
   auto res = invoke(static_json_config(), opts, run_opts);
   EXPECT_EQ(res.exit_code, 1);
-  EXPECT_TRUE(warmup_ran_on_main);
-  EXPECT_FALSE(warmup_overlapped);
-  EXPECT_GE(max_active, 2);
+  EXPECT_TRUE(handoff.all_serial_on_main);
+  EXPECT_EQ(handoff.handoff_calls, 1u);
+  EXPECT_EQ(handoff.first_parallel_index, std::optional<size_t>(6));
+  EXPECT_EQ(handoff.completed_before_handoff,
+            (std::vector<std::string>{"dec_err", "unknown_co", "raw_pc",
+                                      "dur_fail", "small_buf", "init_retry"}));
   EXPECT_NE(res.err.find("[summary] 5 trace(s), 4 waves, 4 instructions"),
             std::string::npos)
       << res.err;
-  EXPECT_NE(res.err.find("[summary] 1 of 8 trace(s) failed to decode"),
+  EXPECT_NE(res.err.find("[summary] 1 of 9 trace(s) failed to decode"),
             std::string::npos)
       << res.err;
   EXPECT_NE(
-      res.err.find("[summary] 1 of 8 trace(s) name a code object their run"),
+      res.err.find("[summary] 1 of 9 trace(s) name a code object their run"),
       std::string::npos)
       << res.err;
-  EXPECT_NE(res.err.find("[summary] 1 of 8 trace(s) rejected by "
+  EXPECT_NE(
+      res.err.find("[summary] 1 of 9 trace(s) referenced an unresolved raw PC"),
+      std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("[summary] 1 of 9 trace(s) rejected by "
                          "--verify_trace_duration=error"),
             std::string::npos)
       << res.err;
+}
+
+TEST_F(LoadIssueStallTest,
+       WarmupNeverStartsParallelWhenNoTraceInitializesClassifier) {
+  add_code_object("run", 1);
+  add_trace("run", 0, 1, "");
+  add_trace("run", 1, 1, "vb");
+  add_trace("run", 2, 1, "err");
+
+  HandoffRecorder handoff;
+  CliRunOptions run_opts;
+  run_opts.jobs = 4;
+  handoff.attach(run_opts);
+  run_opts.decode_fn = [&](rocprof_trace_decoder_se_data_callback_t se_cb,
+                           rocprof_trace_decoder_trace_callback_t trace_cb,
+                           rocprof_trace_decoder_isa_callback_t isa_cb,
+                           void* userdata) {
+    const std::string tag = read_se_bytes(se_cb, userdata);
+    if (tag == "vb") {
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrVNop)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      WaveBuilder wb;
+      wb.inst(kAddrVNop, kValu);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+    }
+    handoff.record_decode_done(tag);
+    return tag == "err"
+               ? ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_SHADER_DATA
+               : ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+  };
+
+  auto res = invoke(static_json_config(), static_inst_options(), run_opts);
+  EXPECT_EQ(res.exit_code, 1);
+  EXPECT_TRUE(handoff.all_serial_on_main);
+  EXPECT_EQ(handoff.handoff_calls, 0u);
+  EXPECT_EQ(handoff.first_parallel_index, std::nullopt);
+}
+
+TEST_F(LoadIssueStallTest, ParallelPhaseOverlapsDecodesAfterWarmup) {
+  add_code_object("run", 1);
+  add_trace("run", 0, 1, "init");
+  add_trace("run", 1, 1, "p1");
+  add_trace("run", 2, 1, "p2");
+  add_trace("run", 3, 1, "p3");
+  add_trace("run", 4, 1, "p4");
+
+  HandoffRecorder handoff;
+  std::mutex mu;
+  std::condition_variable cv;
+  int active = 0;
+  int max_active = 0;
+
+  CliRunOptions run_opts;
+  run_opts.jobs = 4;
+  handoff.attach(run_opts);
+  run_opts.decode_fn = [&](rocprof_trace_decoder_se_data_callback_t se_cb,
+                           rocprof_trace_decoder_trace_callback_t trace_cb,
+                           rocprof_trace_decoder_isa_callback_t isa_cb,
+                           void* userdata) {
+    const std::string tag = read_se_bytes(se_cb, userdata);
+    if (tag != "init") {
+      std::unique_lock<std::mutex> lk(mu);
+      active++;
+      max_active = std::max(max_active, active);
+      cv.notify_all();
+      cv.wait_for(lk, std::chrono::seconds(2), [&] { return max_active >= 2; });
+    }
+
+    EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+    WaveBuilder wb;
+    wb.inst(kAddrSEndpgm, kImmed);
+    auto w = wb.wave();
+    trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+
+    if (tag != "init") {
+      std::lock_guard<std::mutex> lk(mu);
+      active--;
+    }
+    handoff.record_decode_done(tag);
+    return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+  };
+
+  auto res = invoke(static_json_config(), static_inst_options(), run_opts);
+  EXPECT_EQ(res.exit_code, 0);
+  EXPECT_TRUE(handoff.all_serial_on_main);
+  EXPECT_EQ(handoff.handoff_calls, 1u);
+  EXPECT_EQ(handoff.first_parallel_index, std::optional<size_t>(1));
+  EXPECT_EQ(handoff.completed_before_handoff,
+            (std::vector<std::string>{"init"}));
+  EXPECT_GE(max_active, 2);
 }
 
 TEST_F(LoadIssueStallTest, RealDecoderRejectsMalformedTracesWithoutAborting) {
@@ -812,36 +877,15 @@ TEST_F(LoadIssueStallTest,
   add_trace("b", 4, 1, "p4");
   add_trace("b", 5, 1, "p5");
 
-  const auto main_tid = std::this_thread::get_id();
-  std::mutex mu;
-  std::condition_variable cv;
-  int active = 0;
-  int max_active = 0;
-  bool warmup_ran_on_main = true;
-  bool warmup_overlapped = false;
-
+  HandoffRecorder handoff;
   CliRunOptions run_opts;
   run_opts.jobs = 4;
+  handoff.attach(run_opts);
   run_opts.decode_fn = [&](rocprof_trace_decoder_se_data_callback_t se_cb,
                            rocprof_trace_decoder_trace_callback_t trace_cb,
                            rocprof_trace_decoder_isa_callback_t isa_cb,
                            void* userdata) {
     const std::string tag = read_se_bytes(se_cb, userdata);
-    const bool is_warmup = (tag.empty() || tag == "init");
-    {
-      std::unique_lock<std::mutex> lk(mu);
-      active++;
-      max_active = std::max(max_active, active);
-      if (is_warmup) {
-        if (std::this_thread::get_id() != main_tid) warmup_ran_on_main = false;
-        if (active != 1) warmup_overlapped = true;
-      } else {
-        cv.notify_all();
-        cv.wait_for(lk, std::chrono::seconds(2),
-                    [&] { return max_active >= 2; });
-      }
-    }
-
     if (!tag.empty()) {
       EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
                 ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
@@ -850,27 +894,237 @@ TEST_F(LoadIssueStallTest,
       auto w = wb.wave();
       trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
     }
-
-    {
-      std::lock_guard<std::mutex> lk(mu);
-      active--;
-    }
+    handoff.record_decode_done(tag);
     return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
   };
 
   auto res = invoke(static_json_config(), static_inst_options(), run_opts);
   EXPECT_EQ(res.exit_code, 1);
-  EXPECT_TRUE(warmup_ran_on_main);
-  EXPECT_FALSE(warmup_overlapped);
-  EXPECT_GE(max_active, 2);
+  EXPECT_TRUE(handoff.all_serial_on_main);
+  EXPECT_EQ(handoff.handoff_calls, 1u);
+  EXPECT_EQ(handoff.first_parallel_index, std::optional<size_t>(3));
   EXPECT_NE(res.err.find("a code object of their run could not be loaded"),
             std::string::npos)
       << res.err;
   if (unreadable_enforced) {
+    EXPECT_EQ(handoff.completed_before_handoff,
+              (std::vector<std::string>{"init"}));
     EXPECT_NE(res.err.find("1 of 7 trace(s) could not be read"),
               std::string::npos)
         << res.err;
+  } else {
+    EXPECT_EQ(handoff.completed_before_handoff,
+              (std::vector<std::string>{"", "init"}));
   }
+}
+
+TEST_F(LoadIssueStallTest,
+       UnresolvedRawPcFailsTraceEvenWithParserSuccessAndSubsequentWave) {
+  add_code_object("run", 1);
+  add_trace("run", 0, 1, "good0");
+  const std::string raw_path = add_trace("run", 1, 1, "raw_isa");
+  const std::string raw_wave_path = add_trace("run", 2, 1, "raw_wave");
+  add_trace("run", 3, 1, "good3_with_null_pc");
+
+  auto make_decode_fn = []() -> DecodeTraceFn {
+    return [](rocprof_trace_decoder_se_data_callback_t se_cb,
+              rocprof_trace_decoder_trace_callback_t trace_cb,
+              rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata) {
+      const std::string tag = read_se_bytes(se_cb, userdata);
+      if (tag == "raw_isa") {
+        // Unresolved nonzero raw PC queried via ISA callback, followed by an
+        // INFO notification, a subsequent wave carrying that raw PC, and
+        // parser success. Must fail the trace cleanly without hitting
+        // WaveAnalysis's code_object_id != 0 assertion.
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, {0x4000, 0}),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        auto info = ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE;
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_INFO, &info, 1,
+                 userdata);
+
+        rocprofiler_thread_trace_decoder_inst_t raw_inst{};
+        raw_inst.category = kSalu;
+        raw_inst.duration = 4;
+        raw_inst.stall = 1;
+        raw_inst.time = 0;
+        raw_inst.pc = {0x4000, 0};
+        rocprofiler_thread_trace_decoder_wave_t w{};
+        w.instructions_size = 1;
+        w.instructions_array = &raw_inst;
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      }
+      if (tag == "raw_wave") {
+        // Nonzero raw PC appearing in a wave record even without an ISA query.
+        rocprofiler_thread_trace_decoder_inst_t raw_inst{};
+        raw_inst.category = kSalu;
+        raw_inst.duration = 4;
+        raw_inst.stall = 1;
+        raw_inst.time = 0;
+        raw_inst.pc = {0x5000, 0};
+        rocprofiler_thread_trace_decoder_wave_t w{};
+        w.instructions_size = 1;
+        w.instructions_array = &raw_inst;
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      }
+
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      WaveBuilder wb;
+      if (tag == "good3_with_null_pc") {
+        // Ordinary {0, 0} placeholder records remain valid and skipped.
+        wb.null_pc();
+      }
+      wb.inst(kAddrSEndpgm, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+  };
+
+  CliRunOptions serial_opts;
+  serial_opts.jobs = 1;
+  serial_opts.decode_fn = make_decode_fn();
+  auto serial =
+      invoke(static_json_config(), static_inst_options(), serial_opts);
+
+  CliRunOptions parallel_opts;
+  parallel_opts.jobs = 4;
+  parallel_opts.decode_fn = make_decode_fn();
+  auto parallel =
+      invoke(static_json_config(), static_inst_options(), parallel_opts);
+
+  EXPECT_EQ(serial.exit_code, 1);
+  EXPECT_EQ(parallel.exit_code, 1);
+  EXPECT_EQ(serial.out, parallel.out);
+  EXPECT_EQ(serial.err, parallel.err);
+
+  const std::string expected_err =
+      "WARNING: " + raw_path + ": " +
+      rocprof_trace_decoder_get_info_string(
+          ROCPROFILER_THREAD_TRACE_DECODER_INFO_STITCH_INCOMPLETE) +
+      "\n"
+      "error: " +
+      raw_path +
+      ": names unresolved raw PC 0x4000 (code object id 0)\n"
+      "error: " +
+      raw_wave_path +
+      ": names unresolved raw PC 0x5000 (code object id 0)\n"
+      "[summary] 2 trace(s), 2 waves, 2 instructions decoded\n"
+      "[summary] 2 of 4 trace(s) referenced an unresolved raw PC\n";
+  EXPECT_EQ(serial.err, expected_err);
+
+  EXPECT_NE(serial.out.find("\"se_id\":0"), std::string::npos) << serial.out;
+  EXPECT_EQ(serial.out.find("\"se_id\":1"), std::string::npos) << serial.out;
+  EXPECT_EQ(serial.out.find("\"se_id\":2"), std::string::npos) << serial.out;
+  EXPECT_NE(serial.out.find("\"se_id\":3"), std::string::npos) << serial.out;
+
+  // Dispatch containing a failed raw-PC trace must not be declared loop-free.
+  ReportConfig loop_cfg;
+  loop_cfg.report = ReportKind::LoopSummary;
+  loop_cfg.aggregate = AggregateScope::All;
+  loop_cfg.format = ReportFormat::Text;
+  WaveAnalysisOptions loop_opts;
+  loop_opts.detect_loops = true;
+  CliRunOptions loop_run_opts;
+  loop_run_opts.jobs = 2;
+  loop_run_opts.decode_fn = make_decode_fn();
+  auto loop_res = invoke(loop_cfg, loop_opts, loop_run_opts);
+  EXPECT_EQ(loop_res.exit_code, 1);
+  EXPECT_EQ(loop_res.err.find("contained no loop"), std::string::npos)
+      << loop_res.err;
+}
+
+TEST_F(LoadIssueStallTest,
+       CombinedMissingCodeObjectAndParserFailureReportsBothAndCountsOnce) {
+  add_code_object("run", 1);
+  add_trace("run", 0, 1, "good0");
+  const std::string missing_only = add_trace("run", 1, 1, "missing_ok");
+  const std::string missing_and_err = add_trace("run", 2, 1, "missing_err");
+  const std::string raw_and_err = add_trace("run", 3, 1, "raw_err");
+  add_trace("run", 4, 1, "good4");
+
+  auto make_decode_fn = []() -> DecodeTraceFn {
+    return [](rocprof_trace_decoder_se_data_callback_t se_cb,
+              rocprof_trace_decoder_trace_callback_t trace_cb,
+              rocprof_trace_decoder_isa_callback_t isa_cb, void* userdata) {
+      const std::string tag = read_se_bytes(se_cb, userdata);
+      if (tag == "missing_ok") {
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, {kAddrSEndpgm, 99}),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      }
+      if (tag == "missing_err") {
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, {kAddrSEndpgm, 77}),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_SHADER_DATA;
+      }
+      if (tag == "raw_err") {
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, {0x6000, 0}),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR;
+      }
+
+      EXPECT_EQ(query_isa(isa_cb, userdata, pc(kAddrSEndpgm)),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+      WaveBuilder wb;
+      wb.inst(kAddrSEndpgm, kImmed);
+      auto w = wb.wave();
+      trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+  };
+
+  CliRunOptions serial_opts;
+  serial_opts.jobs = 1;
+  serial_opts.decode_fn = make_decode_fn();
+  auto serial =
+      invoke(static_json_config(), static_inst_options(), serial_opts);
+
+  CliRunOptions parallel_opts;
+  parallel_opts.jobs = 4;
+  parallel_opts.decode_fn = make_decode_fn();
+  auto parallel =
+      invoke(static_json_config(), static_inst_options(), parallel_opts);
+
+  EXPECT_EQ(serial.exit_code, 1);
+  EXPECT_EQ(parallel.exit_code, 1);
+  EXPECT_EQ(serial.out, parallel.out);
+  EXPECT_EQ(serial.err, parallel.err);
+
+  const std::string expected_err =
+      "error: " + missing_only +
+      ": names code object id 99, which its run does not have\n"
+      "error: " +
+      missing_and_err +
+      ": names code object id 77, which its run does not have\n"
+      "error: " +
+      missing_and_err +
+      ": trace decoder failed "
+      "(ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_SHADER_DATA, "
+      "status=4)\n"
+      "error: " +
+      raw_and_err +
+      ": names unresolved raw PC 0x6000 (code object id 0)\n"
+      "error: " +
+      raw_and_err +
+      ": trace decoder failed "
+      "(ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR, status=1)\n"
+      "[summary] 2 trace(s), 2 waves, 2 instructions decoded\n"
+      "[summary] 1 of 5 trace(s) name a code object their run does not have\n"
+      "[summary] 2 of 5 trace(s) failed to decode\n";
+  EXPECT_EQ(serial.err, expected_err);
+
+  EXPECT_NE(serial.out.find("\"se_id\":0"), std::string::npos) << serial.out;
+  EXPECT_EQ(serial.out.find("\"se_id\":1"), std::string::npos) << serial.out;
+  EXPECT_EQ(serial.out.find("\"se_id\":2"), std::string::npos) << serial.out;
+  EXPECT_EQ(serial.out.find("\"se_id\":3"), std::string::npos) << serial.out;
+  EXPECT_NE(serial.out.find("\"se_id\":4"), std::string::npos) << serial.out;
 }
 
 }  // namespace
