@@ -89,6 +89,14 @@ inline bool is_null_pc(const rocprofiler_thread_trace_decoder_inst_t& inst) {
 /// Expects each s_barrier's MSG+IMMED token pair coalesced into one record,
 /// as WaveAnalysis does before calling this; uncoalesced, every pass through
 /// a body holding a barrier counts it as two instructions.
+///
+/// When multiple discovered back-edges share a loop header, dynamic nesting is
+/// inferred from closing-branch exit order, non-taken closing branches, and
+/// exclusive PCs observed on confirmed loop-exit passes. For partial waves cut
+/// off before any shared-header exit (where two unconditional shared-header
+/// layouts can produce identical record sequences), the detector falls back
+/// deterministically to back-edge source-address order (treating the higher-
+/// address out-of-line back-edge as inner).
 WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave);
 
 }  // namespace my_rocperf_tool

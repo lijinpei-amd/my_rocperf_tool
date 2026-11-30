@@ -1715,27 +1715,6 @@ TEST_F(LoadIssueStallTest,
           trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
                    userdata);
         }
-        // Wave 3: mismatch-recovery lookahead past unexecuted s_endpgm
-        // (0x0c -> 0x10 OOB) while trying to match a trailing unattributed
-        // SALU {0, 0} record after an earlier attributed PC (0x00, next 0x04),
-        // as in partial gfx1201 navi4_barriernop traces.
-        EXPECT_EQ(
-            query_isa(isa_cb, userdata, pc(kOnePastTextEnd)),
-            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
-        {
-          rocprofiler_thread_trace_decoder_inst_t insts[2]{};
-          insts[0].category = kValu;
-          insts[0].duration = 4;
-          insts[0].pc = pc(kAddrVNop);
-          insts[1].category = kSalu;
-          insts[1].duration = 4;
-          insts[1].pc = {0, 0};
-          rocprofiler_thread_trace_decoder_wave_t w{};
-          w.instructions_size = 2;
-          w.instructions_array = insts;
-          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1,
-                   userdata);
-        }
         return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
       };
       int rc = run_cli(lookahead_dir.string(), cfg, wopts, opts);
@@ -1746,7 +1725,7 @@ TEST_F(LoadIssueStallTest,
                        ROCPROFILER_THREAD_TRACE_DECODER_INFO_WAVE_INCOMPLETE)),
           std::string::npos)
           << err;
-      EXPECT_NE(err.find("[summary] 1 trace(s), 4 waves, 4 instructions"),
+      EXPECT_NE(err.find("[summary] 1 trace(s), 3 waves, 3 instructions"),
                 std::string::npos)
           << err;
       EXPECT_EQ(err.find("error:"), std::string::npos) << err;
@@ -2168,6 +2147,189 @@ TEST_F(LoadIssueStallTest,
         std::string::npos)
         << res.err;
     EXPECT_EQ(res.err.find("contained no loop"), std::string::npos) << res.err;
+  }
+}
+
+TEST_F(LoadIssueStallTest,
+       MismatchScanTailSucceedsWhileExplicitPcAtFallthroughAndSkipChainFail) {
+  // Part 1: straight-line mismatch scan in gfx942.o (0x00..0x1c -> 0x24 OOB)
+  // ending in a trailing unattributed SALU record succeeds, while an explicit
+  // NEW_PC failure targeting the same known fall-through 0x24 mid-wave (or
+  // before 0x1c is cached) fails across all report modes.
+  {
+    constexpr uint64_t kOnePastGfx942 = 0x24;
+    auto dir = root_ / "mismatch_and_setpc";
+    fs::create_directories(dir);
+    fs::copy_file(fixture_code_object_path("gfx942"),
+                  dir / "run_gfx942_code_object_id_1.out");
+    const auto trace_path = dir / "run_1_shader_engine_0_1.att";
+    std::ofstream(trace_path, std::ios::binary) << "ok";
+
+    // (a) Straight-line mismatch scan past unexecuted instructions to 0x24 OOB
+    // leaving a trailing unattributed record succeeds cleanly.
+    {
+      std::string out, err;
+      CliRunOptions opts;
+      opts.jobs = 1;
+      opts.stdout_sink = [&](std::string_view s) { out += s; };
+      opts.stderr_sink = [&](std::string_view s) { err += s; };
+      opts.flush_stdout = [] {};
+      opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
+                          rocprof_trace_decoder_trace_callback_t trace_cb,
+                          rocprof_trace_decoder_isa_callback_t isa_cb,
+                          void* userdata) {
+        for (uint64_t addr : {0x00u, 0x04u, 0x0cu, 0x10u, 0x18u, 0x1cu}) {
+          EXPECT_EQ(query_isa(isa_cb, userdata, {addr, 1}),
+                    ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+        }
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        WaveBuilder wb;
+        wb.inst(0x00, kImmed).null_pc();
+        auto w = wb.wave();
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      };
+      int rc = run_cli(dir.string(), static_json_config(),
+                       static_inst_options(), opts);
+      EXPECT_EQ(rc, 0) << err;
+      EXPECT_NE(err.find("[summary] 1 trace(s), 1 waves, 1 instructions"),
+                std::string::npos)
+          << err;
+    }
+
+    // (b) Explicit NEW_PC failure targeting known fall-through 0x24 mid-wave
+    // (after Wave 0 cached 0x1c -> 0x24, leaving unattributed records mid-wave
+    // and probing 0x24 again at 0x1c) AND before 0x1c is cached must fail.
+    for (bool cached_in_prior_wave : {false, true}) {
+      SCOPED_TRACE(cached_in_prior_wave ? "cached_in_prior_wave"
+                                        : "before_cached");
+      for (ReportKind kind : {ReportKind::StaticInst, ReportKind::LoopSummary,
+                              ReportKind::None}) {
+        SCOPED_TRACE(static_cast<int>(kind));
+        ReportConfig cfg;
+        cfg.report = kind;
+        cfg.aggregate = AggregateScope::All;
+        cfg.format = ReportFormat::Json;
+        WaveAnalysisOptions wopts;
+        wopts.detect_loops = (kind == ReportKind::LoopSummary);
+        wopts.aggregate = AggregateScope::All;
+        if (kind == ReportKind::StaticInst)
+          wopts.inst_profile = InstProfileKind::Static;
+
+        std::string out, err;
+        CliRunOptions opts;
+        opts.jobs = 1;
+        opts.stdout_sink = [&](std::string_view s) { out += s; };
+        opts.stderr_sink = [&](std::string_view s) { err += s; };
+        opts.flush_stdout = [] {};
+        opts.decode_fn = [cached_in_prior_wave](
+                             rocprof_trace_decoder_se_data_callback_t,
+                             rocprof_trace_decoder_trace_callback_t trace_cb,
+                             rocprof_trace_decoder_isa_callback_t isa_cb,
+                             void* userdata) {
+          EXPECT_EQ(query_isa(isa_cb, userdata, {0x00, 1}),
+                    ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+          if (cached_in_prior_wave) {
+            EXPECT_EQ(query_isa(isa_cb, userdata, {0x1c, 1}),
+                      ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+            EXPECT_EQ(
+                query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
+                ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+            WaveBuilder wb0;
+            wb0.inst(0x00, kImmed).inst(0x1c, kValu);
+            auto w0 = wb0.wave();
+            trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w0, 1,
+                     userdata);
+          }
+          // Explicit NEW_PC lookup at 0x24 fails before end-of-wave 0x1c probe.
+          EXPECT_EQ(
+              query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
+              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+          if (!cached_in_prior_wave) {
+            EXPECT_EQ(query_isa(isa_cb, userdata, {0x1c, 1}),
+                      ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+          }
+          EXPECT_EQ(
+              query_isa(isa_cb, userdata, {kOnePastGfx942, 1}),
+              ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+          WaveBuilder wb1;
+          wb1.inst(0x00, kImmed).null_pc().inst(0x1c, kValu);
+          auto w1 = wb1.wave();
+          trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w1, 1,
+                   userdata);
+          return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+        };
+        int rc = run_cli(dir.string(), cfg, wopts, opts);
+        EXPECT_EQ(rc, 1) << err;
+        EXPECT_NE(err.find("vaddr 0x24 is outside every .text section"),
+                  std::string::npos)
+            << err;
+        EXPECT_EQ(err.find("contained no loop"), std::string::npos) << err;
+      }
+    }
+    fs::remove_all(dir);
+  }
+
+  // Part 2: missing final s_endpgm after 34 s_delay_alu (SKIP) + export
+  // (DONT_KNOW) instructions in gfx1200_skip_chain.o (0x00..0x94) must be
+  // matched across the full skipped chain and fail across all report modes.
+  {
+    constexpr uint64_t kMissingEndpgmAddr = 0x94;
+    auto dir = root_ / "skip_chain";
+    fs::create_directories(dir);
+    fs::copy_file(fixture_code_object_path("gfx1200_skip_chain"),
+                  dir / "run_gfx1200_code_object_id_1.out");
+    std::ofstream(dir / "run_1_shader_engine_0_1.att", std::ios::binary)
+        << "ok";
+
+    for (ReportKind kind :
+         {ReportKind::StaticInst, ReportKind::LoopSummary, ReportKind::None}) {
+      SCOPED_TRACE(static_cast<int>(kind));
+      ReportConfig cfg;
+      cfg.report = kind;
+      cfg.aggregate = AggregateScope::All;
+      cfg.format = ReportFormat::Json;
+      WaveAnalysisOptions wopts;
+      wopts.detect_loops = (kind == ReportKind::LoopSummary);
+      wopts.aggregate = AggregateScope::All;
+      if (kind == ReportKind::StaticInst)
+        wopts.inst_profile = InstProfileKind::Static;
+
+      std::string out, err;
+      CliRunOptions opts;
+      opts.jobs = 1;
+      opts.stdout_sink = [&](std::string_view s) { out += s; };
+      opts.stderr_sink = [&](std::string_view s) { err += s; };
+      opts.flush_stdout = [] {};
+      opts.decode_fn = [](rocprof_trace_decoder_se_data_callback_t,
+                          rocprof_trace_decoder_trace_callback_t trace_cb,
+                          rocprof_trace_decoder_isa_callback_t isa_cb,
+                          void* userdata) {
+        // Query s_nop (0x00), all 34 s_delay_alu (0x04..0x88), export (0x8c),
+        // then missing s_endpgm (0x94).
+        for (uint64_t addr = 0x00; addr <= 0x8c; addr += 4) {
+          EXPECT_EQ(query_isa(isa_cb, userdata, {addr, 1}),
+                    ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS);
+        }
+        EXPECT_EQ(
+            query_isa(isa_cb, userdata, {kMissingEndpgmAddr, 1}),
+            ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_ARGUMENT);
+        WaveBuilder wb;
+        wb.inst(0x00, kImmed).null_pc();
+        auto w = wb.wave();
+        trace_cb(ROCPROFILER_THREAD_TRACE_DECODER_RECORD_WAVE, &w, 1, userdata);
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+      };
+      int rc = run_cli(dir.string(), cfg, wopts, opts);
+      EXPECT_EQ(rc, 1) << err;
+      EXPECT_NE(err.find("vaddr 0x94 is outside every .text section"),
+                std::string::npos)
+          << err;
+      EXPECT_EQ(err.find("contained no loop"), std::string::npos) << err;
+    }
+    fs::remove_all(dir);
   }
 }
 

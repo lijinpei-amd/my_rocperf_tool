@@ -37,6 +37,7 @@ add_test_code_object(gfx942_partial_text gfx942)
 add_test_code_object(gfx942_empty_text gfx942)
 add_test_code_object(gfx950 gfx950)
 add_test_code_object(gfx1200 gfx1200)
+add_test_code_object(gfx1200_skip_chain gfx1200)
 # The address changes match section names as assembled, before the rename.
 add_test_code_object(gfx942_two_texts gfx942
     --change-section-address .text=0x2000

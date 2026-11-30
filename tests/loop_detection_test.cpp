@@ -782,5 +782,148 @@ TEST(DetectLoopsTest,
   }
 }
 
+// Complete waves where both shared-header back-edges are unconditional and the
+// outer loop exits via an exclusive guard branch (0x108 -> 0x120) must report
+// identical counts regardless of whether inner trip counts are (2,1,1,1) or
+// (1,2,1,1), and regardless of whether the inner back-edge lies above or below
+// the outer back-edge.
+TEST(DetectLoopsTest, SharedHeaderExitGuardNestingIsIndependentOfTripOrder) {
+  constexpr uint64_t kSharedHeader = 0x100;
+  constexpr uint64_t kInnerExitBranch = 0x104;
+  constexpr uint64_t kAfterLoops = 0x120;
+
+  for (bool inverted_layout : {true, false}) {
+    const uint64_t kOuterGuard = inverted_layout ? 0x108 : 0x10c;
+    const uint64_t kOuterBranch = inverted_layout ? 0x10c : 0x110;
+    const uint64_t kInnerBranch = inverted_layout ? 0x110 : 0x108;
+    const BackEdge kOuter{kCodeObject, kOuterBranch, kSharedHeader};
+    const BackEdge kInner{kCodeObject, kInnerBranch, kSharedHeader};
+
+    for (bool longer_first : {true, false}) {
+      SCOPED_TRACE(std::string(inverted_layout ? "inverted-" : "standard-") +
+                   (longer_first ? "2,1,1,1" : "1,2,1,1"));
+      std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+      auto add = [&](uint64_t addr,
+                     rocprofiler_thread_trace_decoder_inst_category_t cat) {
+        auto& inst = insts.emplace_back();
+        inst.pc = {addr, kCodeObject};
+        inst.category = cat;
+        inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+        inst.duration = kDuration;
+      };
+
+      for (int outer = 0; outer < 4; ++outer) {
+        const int trips = (outer == (longer_first ? 0 : 1)) ? 2 : 1;
+        for (int inner = 0; inner < trips; ++inner) {
+          add(kSharedHeader, kSalu);
+          if (inner == trips - 1) {
+            add(kInnerExitBranch, kNext);
+            break;
+          }
+          add(kInnerExitBranch, kJump);
+          add(kInnerBranch, kJump);
+        }
+        if (outer == 3) {
+          add(kOuterGuard, kJump);
+          break;
+        }
+        add(kOuterGuard, kNext);
+        add(kOuterBranch, kJump);
+      }
+      add(kAfterLoops, kSalu);
+
+      rocprofiler_thread_trace_decoder_wave_t wave{};
+      wave.instructions_array = insts.data();
+      wave.instructions_size = insts.size();
+
+      auto info = detect_loops(wave);
+      ASSERT_EQ(info.loops.size(), 2u);
+      const DetectedLoop* inner_loop = nullptr;
+      const DetectedLoop* outer_loop = nullptr;
+      for (const auto& loop : info.loops) {
+        if (loop.back_edge == kInner) inner_loop = &loop;
+        if (loop.back_edge == kOuter) outer_loop = &loop;
+      }
+      ASSERT_NE(inner_loop, nullptr);
+      ASSERT_NE(outer_loop, nullptr);
+
+      EXPECT_EQ(outer_loop->stats.iteration_count, 4u);
+      EXPECT_EQ(inner_loop->stats.iteration_count, 5u);
+      if (inverted_layout) {
+        EXPECT_EQ(outer_loop->stats.total_duration, 17u * kDuration);
+        EXPECT_EQ(inner_loop->stats.total_duration, 18u * kDuration);
+      } else {
+        EXPECT_EQ(outer_loop->stats.total_duration, 18u * kDuration);
+        EXPECT_EQ(inner_loop->stats.total_duration, 11u * kDuration);
+      }
+    }
+  }
+}
+
+// A partial wave ending on a terminal JUMP has an unknown target (neither
+// taken nor non-taken) and must not invert shared-header nesting.
+TEST(DetectLoopsTest, TerminalJumpAtWaveEndDoesNotInvertSharedHeaderNesting) {
+  constexpr uint64_t kSharedHeader = 0x100;
+  constexpr uint64_t kEarlyExitBranch = 0x104;
+  constexpr uint64_t kOuterBranch = 0x108;
+  constexpr uint64_t kInnerBranch = 0x110;
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kSharedHeader};
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kSharedHeader};
+
+  for (bool with_terminal_jump : {false, true}) {
+    SCOPED_TRACE(with_terminal_jump ? "with_terminal_jump"
+                                    : "before_terminal_jump");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+      inst.duration = kDuration;
+    };
+
+    for (int outer = 0; outer < 3; ++outer) {
+      const int trips = (outer == 2) ? 1 : 3;
+      for (int inner = 0; inner < trips; ++inner) {
+        add(kSharedHeader, kSalu);
+        if (outer == 2) {
+          add(kEarlyExitBranch, kJump);
+          if (with_terminal_jump) add(kInnerBranch, kJump);
+          break;
+        }
+        if (inner == trips - 1) {
+          add(kEarlyExitBranch, kNext);
+          break;
+        }
+        add(kEarlyExitBranch, kJump);
+        add(kInnerBranch, kJump);
+      }
+      if (outer < 2) add(kOuterBranch, kJump);
+    }
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave);
+    ASSERT_EQ(info.loops.size(), 2u);
+    const DetectedLoop* inner_loop = nullptr;
+    const DetectedLoop* outer_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner_loop = &loop;
+      if (loop.back_edge == kOuter) outer_loop = &loop;
+    }
+    ASSERT_NE(inner_loop, nullptr);
+    ASSERT_NE(outer_loop, nullptr);
+
+    EXPECT_EQ(outer_loop->stats.iteration_count, 3u);
+    EXPECT_EQ(outer_loop->stats.total_duration, 16u * kDuration);
+    EXPECT_EQ(inner_loop->stats.iteration_count, 7u);
+    EXPECT_EQ(inner_loop->stats.total_duration,
+              (with_terminal_jump ? 21u : 20u) * kDuration);
+  }
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool

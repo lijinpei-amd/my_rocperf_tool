@@ -1,6 +1,7 @@
 #include "my_rocperf_tool/loop_detection.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "trace_decoder_types.h"
 
@@ -72,46 +73,99 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
                      std::pair{inner, outer}) != exits_into.end();
   };
   if (has_shared_header) {
+    struct HeaderPassState {
+      bool active = false;
+      bool saw_outside_all = false;
+      llvm::SmallVector<uint64_t, 8> pcs;
+    };
     llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 4>> seen_exit;
-    llvm::DenseMap<BackEdge, size_t> first_taken_index;
+    llvm::DenseMap<HeaderKey, HeaderPassState> pass_states;
+    llvm::DenseMap<HeaderKey, llvm::SmallDenseSet<uint64_t, 16>> exit_pass_pcs;
+    llvm::DenseMap<BackEdge, llvm::SmallDenseSet<uint64_t, 16>> taken_pass_pcs;
     llvm::DenseMap<BackEdge, uint64_t> non_taken_counts;
-    std::optional<std::pair<size_t, rocprofiler_thread_trace_decoder_pc_t>>
-        last_jump_before_gap;
+    std::optional<rocprofiler_thread_trace_decoder_pc_t> last_jump_before_gap;
     bool in_gap = false;
+
+    auto record_taken_pass = [&](const BackEdge& edge,
+                                 const HeaderKey& header) {
+      auto& pcs = taken_pass_pcs[edge];
+      auto& ps = pass_states[header];
+      if (ps.active) {
+        for (uint64_t pc : ps.pcs) pcs.insert(pc);
+        ps.active = false;
+        ps.saw_outside_all = false;
+        ps.pcs.clear();
+      }
+      pcs.insert(edge.source_addr);
+    };
+
     for (size_t i = 0; i < wave.instructions_size; i++) {
       const auto& inst = wave.instructions_array[i];
       if (is_null_pc(inst)) {
-        if (inst.category != ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT)
+        if (inst.category != ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT) {
           seen_exit.clear();
+          pass_states.clear();
+        }
         in_gap = true;
         continue;
       }
       if (in_gap) {
         if (last_jump_before_gap &&
-            last_jump_before_gap->second.code_object_id ==
-                inst.pc.code_object_id &&
-            inst.pc.address <= last_jump_before_gap->second.address) {
-          BackEdge candidate{last_jump_before_gap->second.code_object_id,
-                             last_jump_before_gap->second.address,
-                             inst.pc.address};
-          if (loop_map.count(candidate))
-            first_taken_index.try_emplace(candidate,
-                                          last_jump_before_gap->first);
+            last_jump_before_gap->code_object_id == inst.pc.code_object_id &&
+            inst.pc.address <= last_jump_before_gap->address) {
+          BackEdge candidate{last_jump_before_gap->code_object_id,
+                             last_jump_before_gap->address, inst.pc.address};
+          if (loop_map.count(candidate)) {
+            HeaderKey h{candidate.code_object_id, candidate.target_addr};
+            if (auto it = edges_by_header.find(h);
+                it != edges_by_header.end() && it->second.size() >= 2) {
+              record_taken_pass(candidate, h);
+            }
+          }
         }
         in_gap = false;
       }
-      HeaderKey pc_key{inst.pc.code_object_id, inst.pc.address};
-      if (auto it = seen_exit.find(pc_key); it != seen_exit.end())
-        it->second.clear();
 
       auto taken = back_edge_at(i);
-      const bool jump_before_null =
+      const bool jump_unknown_target =
           inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP &&
-          i + 1 < wave.instructions_size &&
-          is_null_pc(wave.instructions_array[i + 1]);
+          (i + 1 >= wave.instructions_size ||
+           is_null_pc(wave.instructions_array[i + 1]));
+
       for (const auto& [header, edges] : edges_by_header) {
-        if (edges.size() < 2 || header.first != inst.pc.code_object_id)
-          continue;
+        if (edges.size() < 2) continue;
+        auto& ps = pass_states[header];
+        const bool at_header = (header.first == inst.pc.code_object_id &&
+                                header.second == inst.pc.address);
+        if (at_header) {
+          if (auto it = seen_exit.find(header); it != seen_exit.end())
+            it->second.clear();
+          if (ps.active && ps.saw_outside_all) {
+            auto& exit_set = exit_pass_pcs[header];
+            for (uint64_t pc : ps.pcs) exit_set.insert(pc);
+          }
+          ps.active = true;
+          ps.saw_outside_all = false;
+          ps.pcs.clear();
+          ps.pcs.push_back(inst.pc.address);
+        } else if (ps.active) {
+          bool in_any_edge = false;
+          for (const auto& edge : edges) {
+            if (edge.contains(inst.pc)) {
+              in_any_edge = true;
+              break;
+            }
+          }
+          if (in_any_edge) {
+            if (std::find(ps.pcs.begin(), ps.pcs.end(), inst.pc.address) ==
+                ps.pcs.end())
+              ps.pcs.push_back(inst.pc.address);
+          } else {
+            ps.saw_outside_all = true;
+          }
+        }
+
+        if (header.first != inst.pc.code_object_id) continue;
         for (const auto& edge : edges) {
           if (inst.pc.address != edge.source_addr) continue;
           auto& exited = seen_exit[header];
@@ -120,8 +174,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
               exits_into.emplace_back(prev_edge, edge);
           }
           if (taken && *taken == edge) {
-            first_taken_index.try_emplace(edge, i);
-          } else if (!jump_before_null) {
+            record_taken_pass(edge, header);
+          } else if (!jump_unknown_target) {
             non_taken_counts[edge]++;
             if (std::find(exited.begin(), exited.end(), edge) == exited.end())
               exited.push_back(edge);
@@ -129,21 +183,34 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
         }
       }
       if (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP)
-        last_jump_before_gap = {i, inst.pc};
+        last_jump_before_gap = inst.pc;
       else
         last_jump_before_gap.reset();
     }
 
-    // When an inner loop exits early (before reaching its unconditional
-    // back-edge), direct closing-branch exit order observes neither direction
-    // between the inner and outer shared-header edges. For any unordered pair
-    // sharing a header with no direct exit-order edge, infer (inner, outer)
-    // when one edge never executes non-taken while the other does, or when
-    // neither executes non-taken (e.g. a wave cut off before outer exit) by
-    // the earliest taken back-edge order (an inner loop finishes its first
-    // iteration before its enclosing outer loop does).
-    for (const auto& [_, edges] : edges_by_header) {
+    for (const auto& [header, ps] : pass_states) {
+      if (ps.active && ps.saw_outside_all) {
+        auto& exit_set = exit_pass_pcs[header];
+        for (uint64_t pc : ps.pcs) exit_set.insert(pc);
+      }
+    }
+
+    // For unordered pairs sharing a header where direct closing-branch exit
+    // order observed neither direction:
+    //  1. If one closing branch executed non-taken while the other never did,
+    //     the unconditional back-edge is inner and the exiting branch is outer.
+    //  2. If neither closing branch executed non-taken, check PCs executed on
+    //     confirmed loop-exit passes (passes that left all edges of this header
+    //     without taking a back-edge): a PC exclusive to one edge's taken
+    //     passes (such as an outer exit guard before an unconditional outer
+    //     back-edge) identifies that edge as outer independently of trip order.
+    //  3. For partial waves cut off before any exit (where two unconditional
+    //     shared-header layouts can produce identical record sequences), fall
+    //     back deterministically to back-edge source-address order, treating
+    //     the higher-address out-of-line back-edge as inner.
+    for (const auto& [header, edges] : edges_by_header) {
       if (edges.size() < 2) continue;
+      const auto exit_it = exit_pass_pcs.find(header);
       for (size_t a = 0; a < edges.size(); ++a) {
         for (size_t b = a + 1; b < edges.size(); ++b) {
           const BackEdge& ea = edges[a];
@@ -156,14 +223,28 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
           } else if (ntb == 0 && nta > 0) {
             exits_into.emplace_back(eb, ea);
           } else if (nta == 0 && ntb == 0) {
-            auto ita = first_taken_index.find(ea);
-            auto itb = first_taken_index.find(eb);
-            if (ita != first_taken_index.end() &&
-                itb != first_taken_index.end()) {
-              if (ita->second < itb->second)
-                exits_into.emplace_back(ea, eb);
-              else if (itb->second < ita->second)
-                exits_into.emplace_back(eb, ea);
+            bool a_only_on_exit = false;
+            bool b_only_on_exit = false;
+            if (exit_it != exit_pass_pcs.end()) {
+              const auto it_a = taken_pass_pcs.find(ea);
+              const auto it_b = taken_pass_pcs.find(eb);
+              for (uint64_t pc : exit_it->second) {
+                const bool in_a =
+                    it_a != taken_pass_pcs.end() && it_a->second.count(pc) != 0;
+                const bool in_b =
+                    it_b != taken_pass_pcs.end() && it_b->second.count(pc) != 0;
+                if (in_a && !in_b) a_only_on_exit = true;
+                if (in_b && !in_a) b_only_on_exit = true;
+              }
+            }
+            if (b_only_on_exit && !a_only_on_exit) {
+              exits_into.emplace_back(ea, eb);
+            } else if (a_only_on_exit && !b_only_on_exit) {
+              exits_into.emplace_back(eb, ea);
+            } else if (ea.source_addr > eb.source_addr) {
+              exits_into.emplace_back(ea, eb);
+            } else if (eb.source_addr > ea.source_addr) {
+              exits_into.emplace_back(eb, ea);
             }
           }
         }
