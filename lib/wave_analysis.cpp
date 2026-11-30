@@ -6,6 +6,7 @@
 
 #include "trace_decoder_types.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -69,50 +70,47 @@ InstKind WaveAnalysis::kind_at(const pc_t& pc) {
   return it->second;
 }
 
-// gfx9-style `s_barrier` is the only known instruction whose execution lands
-// in the trace as multiple tokens at the same PC: a barrier_signal (MSG)
-// entry token followed immediately by a barrier_wait (IMMED) exit token, with
-// no scheduling gap between them. Coalesce that pair into one record so
-// PC-keyed accumulation downstream counts a single execution. Any other
-// consecutive same-PC pattern is unknown territory and asserts so the wave
-// decoder's behavior is surfaced rather than silently double-counted.
+// gfx9-style `s_barrier` lands in the trace as two back-to-back tokens at the
+// same PC: a barrier_signal (MESSAGE) entry token followed immediately by a
+// barrier_wait (IMMED) exit token, with no scheduling gap between them.
+// Coalesce only that recognized pair into one record so PC-keyed accumulation
+// downstream counts a single execution. Other consecutive same-PC executions
+// (such as a branch-to-self, non-barrier instructions, reversed tokens, or
+// records separated by a timing gap) remain separate.
 void WaveAnalysis::coalesce_barrier_tokens(const wave_t& wave) {
   coalesced.clear();
   coalesced.reserve(wave.instructions_size);
   constexpr uint32_t kStallMax = (1u << 24) - 1;
+  constexpr int64_t kDurMin = std::numeric_limits<int32_t>::min();
+  constexpr int64_t kDurMax = std::numeric_limits<int32_t>::max();
   auto pc_eq = [](const auto& a, const auto& b) {
     return a.pc.address == b.pc.address &&
            a.pc.code_object_id == b.pc.code_object_id;
   };
   for (size_t i = 0; i < wave.instructions_size;) {
     const auto& cur = wave.instructions_array[i];
-    if (i + 1 >= wave.instructions_size || is_null_pc(cur) ||
-        !pc_eq(cur, wave.instructions_array[i + 1])) {
+    const bool can_coalesce =
+        i + 1 < wave.instructions_size && cur.pc.code_object_id != 0 &&
+        pc_eq(cur, wave.instructions_array[i + 1]) &&
+        cur.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_MESSAGE &&
+        wave.instructions_array[i + 1].category ==
+            ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED &&
+        wave.instructions_array[i + 1].time ==
+            cur.time + static_cast<int64_t>(cur.duration) &&
+        kind_at(cur.pc).cls == InstClass::ClassicBarrier;
+    if (!can_coalesce) {
       coalesced.push_back(cur);
       ++i;
       continue;
     }
     const auto& nxt = wave.instructions_array[i + 1];
-    assert(kind_at(cur.pc).cls == InstClass::ClassicBarrier &&
-           "consecutive same-PC tokens at non-s_barrier PC");
-    assert(cur.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_MESSAGE &&
-           "first s_barrier token must be MESSAGE");
-    assert(nxt.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED &&
-           "second s_barrier token must be IMMED");
-    assert(nxt.time == cur.time + cur.duration &&
-           "no gap allowed between s_barrier MSG and IMMED tokens");
-    assert((i + 2 >= wave.instructions_size ||
-            !pc_eq(cur, wave.instructions_array[i + 2])) &&
-           "expected exactly 2 consecutive same-PC tokens at s_barrier");
     auto merged = cur;
-    uint64_t total_dur = static_cast<uint64_t>(cur.duration) +
-                         static_cast<uint64_t>(nxt.duration);
+    int64_t total_dur =
+        static_cast<int64_t>(cur.duration) + static_cast<int64_t>(nxt.duration);
     uint64_t total_stall =
         static_cast<uint64_t>(cur.stall) + static_cast<uint64_t>(nxt.stall);
     merged.duration =
-        total_dur > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())
-            ? std::numeric_limits<int32_t>::max()
-            : static_cast<int32_t>(total_dur);
+        static_cast<int32_t>(std::clamp(total_dur, kDurMin, kDurMax));
     merged.stall = total_stall > kStallMax ? kStallMax
                                            : static_cast<uint32_t>(total_stall);
     coalesced.push_back(merged);

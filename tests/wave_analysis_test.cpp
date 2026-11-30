@@ -569,5 +569,161 @@ TEST(WaveAnalysisTest, NoInstProfileUnlessAsked) {
   EXPECT_FALSE(result.inst_profile.has_value());
 }
 
+TEST(WaveAnalysisTest, PreservesConsecutiveSamePcBranches) {
+  constexpr uint64_t kSelfPc = 0x100;
+  constexpr BackEdge kSelfEdge{kCodeObject, kSelfPc, kSelfPc};
+
+  for (uint32_t execs : {2u, 3u}) {
+    SCOPED_TRACE(execs);
+    KindTable table;
+    WaveBuilder b;
+    for (uint32_t i = 0; i < execs; ++i) {
+      b.at(kSelfPc, kJump, /*time=*/static_cast<int64_t>(i) * 4, /*duration=*/4,
+           /*stall=*/0);
+    }
+
+    WaveAnalysisOptions options;
+    options.detect_loops = true;
+    options.inst_profile = InstProfileKind::Dynamic;
+    options.aggregate = AggregateScope::All;
+    WaveAnalysis analysis(options, table.classifier());
+    analysis.add_wave(b.wave());
+    auto result = std::move(analysis).finish();
+
+    EXPECT_EQ(result.counts.waves, 1u);
+    EXPECT_EQ(result.counts.insts, execs);
+
+    ASSERT_TRUE(result.inst_profile.has_value());
+    auto groups = std::move(*result.inst_profile).groups();
+    ASSERT_EQ(groups.size(), 1u);
+    EXPECT_DOUBLE_EQ(groups[0].summary.avg_records, static_cast<double>(execs));
+    ASSERT_EQ(groups[0].rows.size(), execs);
+    for (uint32_t i = 0; i < execs; ++i) {
+      EXPECT_EQ(groups[0].rows[i].pc.address, kSelfPc);
+      EXPECT_EQ(groups[0].rows[i].occurrence, i + 1);
+      EXPECT_EQ(groups[0].rows[i].sums.n, 1u);
+      EXPECT_EQ(groups[0].rows[i].sums.dur, 4u);
+    }
+
+    ASSERT_EQ(result.wave_loops.size(), 1u);
+    ASSERT_EQ(result.wave_loops[0].loops.size(), 1u);
+    EXPECT_EQ(result.wave_loops[0].loops[0].back_edge, kSelfEdge);
+    EXPECT_EQ(result.wave_loops[0].loops[0].stats.iteration_count, execs);
+    EXPECT_EQ(result.wave_loops[0].loops[0].stats.total_inst_count, execs);
+    EXPECT_EQ(result.wave_loops[0].loops[0].stats.total_duration, execs * 4u);
+  }
+}
+
+TEST(WaveAnalysisTest, CoalescesOnlyContiguousClassicBarrierMessageImmedPair) {
+  constexpr uint64_t kBarrierValid = 0x100;
+  constexpr uint64_t kBarrierReversed = 0x104;
+  constexpr uint64_t kBarrierSameCat = 0x108;
+  constexpr uint64_t kBarrierGap = 0x10c;
+  constexpr uint64_t kNonBarrierPair = 0x110;
+  KindTable table{{{kBarrierValid, kBarrierKind},
+                   {kBarrierReversed, kBarrierKind},
+                   {kBarrierSameCat, kBarrierKind},
+                   {kBarrierGap, kBarrierKind}}};
+
+  WaveBuilder b;
+  // Genuine classic-barrier MESSAGE + IMMED contiguous pair -> coalesced (1).
+  b.at(kBarrierValid, kMessage, /*time=*/0, /*duration=*/5, /*stall=*/2)
+      .at(kBarrierValid, kImmed, /*time=*/5, /*duration=*/7, /*stall=*/3);
+  // Consecutive null-PC placeholders -> uncounted, must not abort or merge.
+  b.null_pc().null_pc();
+  // Reversed tokens (IMMED then MESSAGE) at classic barrier -> separate (2).
+  b.at(kBarrierReversed, kImmed, /*time=*/20, /*duration=*/4, /*stall=*/1)
+      .at(kBarrierReversed, kMessage, /*time=*/24, /*duration=*/6, /*stall=*/1);
+  // Same category (MESSAGE + MESSAGE) at classic barrier -> separate (2).
+  b.at(kBarrierSameCat, kMessage, /*time=*/40, /*duration=*/4, /*stall=*/0)
+      .at(kBarrierSameCat, kMessage, /*time=*/44, /*duration=*/4, /*stall=*/0);
+  // Timing gap between MESSAGE and IMMED at classic barrier -> separate (2).
+  b.at(kBarrierGap, kMessage, /*time=*/60, /*duration=*/4, /*stall=*/1)
+      .at(kBarrierGap, kImmed, /*time=*/68, /*duration=*/6, /*stall=*/2);
+  // Contiguous MESSAGE + IMMED at non-barrier PC -> separate (2).
+  b.at(kNonBarrierPair, kMessage, /*time=*/80, /*duration=*/4, /*stall=*/0)
+      .at(kNonBarrierPair, kImmed, /*time=*/84, /*duration=*/4, /*stall=*/0);
+
+  WaveAnalysisOptions options;
+  options.detect_loops = false;
+  options.inst_profile = InstProfileKind::Static;
+  options.aggregate = AggregateScope::All;
+  WaveAnalysis analysis(options, table.classifier());
+  analysis.add_wave(b.wave());
+  auto result = std::move(analysis).finish();
+
+  EXPECT_EQ(result.counts.insts, 1u + 2u + 2u + 2u + 2u);
+  ASSERT_TRUE(result.inst_profile.has_value());
+  auto groups = std::move(*result.inst_profile).groups();
+  ASSERT_EQ(groups.size(), 1u);
+  ASSERT_EQ(groups[0].rows.size(), 5u);
+
+  EXPECT_EQ(groups[0].rows[0].pc.address, kBarrierValid);
+  EXPECT_EQ(groups[0].rows[0].sums.n, 1u);
+  EXPECT_EQ(groups[0].rows[0].sums.dur, 12u);
+  EXPECT_EQ(groups[0].rows[0].sums.stall, 5u);
+
+  EXPECT_EQ(groups[0].rows[1].pc.address, kBarrierReversed);
+  EXPECT_EQ(groups[0].rows[1].sums.n, 2u);
+  EXPECT_EQ(groups[0].rows[1].sums.dur, 10u);
+
+  EXPECT_EQ(groups[0].rows[2].pc.address, kBarrierSameCat);
+  EXPECT_EQ(groups[0].rows[2].sums.n, 2u);
+  EXPECT_EQ(groups[0].rows[2].sums.dur, 8u);
+
+  EXPECT_EQ(groups[0].rows[3].pc.address, kBarrierGap);
+  EXPECT_EQ(groups[0].rows[3].sums.n, 2u);
+  EXPECT_EQ(groups[0].rows[3].sums.dur, 10u);
+
+  EXPECT_EQ(groups[0].rows[4].pc.address, kNonBarrierPair);
+  EXPECT_EQ(groups[0].rows[4].sums.n, 2u);
+  EXPECT_EQ(groups[0].rows[4].sums.dur, 8u);
+}
+
+TEST(WaveAnalysisTest, SamePcBranchesCoexistWithBarrierPairAndNullPc) {
+  constexpr uint64_t kBarrierPc = 0xf0;
+  constexpr uint64_t kSelfBranchPc = 0x100;
+  constexpr BackEdge kSelfEdge{kCodeObject, kSelfBranchPc, kSelfBranchPc};
+  KindTable table{{{kBarrierPc, kBarrierKind}}};
+
+  WaveBuilder b;
+  // Genuine barrier pair merges into 1 record (duration 12, stall 5).
+  b.at(kBarrierPc, kMessage, /*time=*/0, /*duration=*/5, /*stall=*/2)
+      .at(kBarrierPc, kImmed, /*time=*/5, /*duration=*/7, /*stall=*/3)
+      .null_pc()
+      // Three consecutive self-branch executions stay separate (3 occurrences).
+      .at(kSelfBranchPc, kJump, /*time=*/20, /*duration=*/4, /*stall=*/0)
+      .at(kSelfBranchPc, kJump, /*time=*/24, /*duration=*/4, /*stall=*/0)
+      .at(kSelfBranchPc, kNext, /*time=*/28, /*duration=*/4, /*stall=*/0)
+      .null_pc();
+
+  WaveAnalysisOptions options;
+  options.detect_loops = true;
+  options.inst_profile = InstProfileKind::Dynamic;
+  options.aggregate = AggregateScope::All;
+  WaveAnalysis analysis(options, table.classifier());
+  analysis.add_wave(b.wave());
+  auto result = std::move(analysis).finish();
+
+  EXPECT_EQ(result.counts.insts, 4u);
+  ASSERT_TRUE(result.inst_profile.has_value());
+  auto groups = std::move(*result.inst_profile).groups();
+  ASSERT_EQ(groups.size(), 1u);
+  ASSERT_EQ(groups[0].rows.size(), 4u);
+  EXPECT_EQ(groups[0].rows[0].pc.address, kBarrierPc);
+  EXPECT_EQ(groups[0].rows[0].occurrence, 1u);
+  EXPECT_EQ(groups[0].rows[0].sums.dur, 12u);
+  EXPECT_EQ(groups[0].rows[0].sums.stall, 5u);
+  for (uint32_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(groups[0].rows[i + 1].pc.address, kSelfBranchPc);
+    EXPECT_EQ(groups[0].rows[i + 1].occurrence, i + 1);
+    EXPECT_EQ(groups[0].rows[i + 1].sums.dur, 4u);
+  }
+  ASSERT_EQ(result.wave_loops.size(), 1u);
+  ASSERT_EQ(result.wave_loops[0].loops.size(), 1u);
+  EXPECT_EQ(result.wave_loops[0].loops[0].back_edge, kSelfEdge);
+  EXPECT_EQ(result.wave_loops[0].loops[0].stats.iteration_count, 3u);
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool

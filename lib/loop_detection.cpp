@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace my_rocperf_tool {
 
@@ -40,17 +41,23 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
 
   if (loop_map.empty()) return result;
 
-  // The pass in progress through each loop's body. Its iteration_count stays
-  // 0 until flush counts it as one iteration of the loop.
-  llvm::DenseMap<BackEdge, LoopStats> active_iters;
-  for (const auto& [edge, _] : loop_map) active_iters[edge] = LoopStats{};
+  // The pass in progress through each loop's body, plus boundary tracking so
+  // re-entered inner loops flush each invocation's final pass without
+  // overcounting temporary excursions that return to mid-body.
+  struct ActivePass {
+    LoopStats stats;
+    bool prev_in_body = false;
+    bool prev_at_closing_branch = false;
+  };
+  llvm::DenseMap<BackEdge, ActivePass> active_iters;
+  for (const auto& [edge, _] : loop_map) active_iters[edge] = ActivePass{};
   auto flush = [&loop_map](const BackEdge& edge, LoopStats& pass) {
     pass.iteration_count = 1;
     loop_map[edge] += pass;
     pass = LoopStats{};
   };
 
-  // Pass 2: accumulate stats, flushing on each back-edge hit.
+  // Pass 2: accumulate stats, flushing on each loop pass boundary.
   int64_t last_time = wave.begin_time;
 
   for (size_t i = 0; i < wave.instructions_size; i++) {
@@ -59,35 +66,59 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
 
     uint32_t idle = compute_idle(inst, last_time);
 
-    // Accumulate this instruction into all active loop iterations whose
-    // address range contains this instruction's PC.
-    for (auto& [edge, pass] : active_iters) {
-      if (edge.contains(inst.pc)) {
-        pass.total_inst_count++;
-        pass.total_duration += inst.duration;
-        pass.total_stall += inst.stall;
-        pass.total_idle += idle;
-      }
-    }
-
-    // On a back-edge, flush the current iteration and start the next.
+    std::optional<BackEdge> taken_back_edge;
     if (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP &&
         i + 1 < wave.instructions_size) {
       const auto& next = wave.instructions_array[i + 1];
       if (next.pc.code_object_id == inst.pc.code_object_id &&
           next.pc.address <= inst.pc.address) {
-        BackEdge edge{inst.pc.code_object_id, inst.pc.address, next.pc.address};
+        taken_back_edge =
+            BackEdge{inst.pc.code_object_id, inst.pc.address, next.pc.address};
+      }
+    }
 
-        auto iter_it = active_iters.find(edge);
-        if (iter_it != active_iters.end()) flush(edge, iter_it->second);
+    for (auto& [edge, active] : active_iters) {
+      if (!edge.contains(inst.pc)) {
+        // Leaving the body directly from the closing branch completes the
+        // current pass (e.g. loop fall-through or branch out of an inner loop).
+        // Leaving from mid-body keeps the pass pending so a temporary call or
+        // cold-path excursion returning to the middle of the body stays in the
+        // same iteration.
+        if (active.prev_at_closing_branch && active.stats.total_inst_count > 0)
+          flush(edge, active.stats);
+        active.prev_in_body = false;
+        active.prev_at_closing_branch = false;
+        continue;
+      }
+
+      // If an earlier exit bypassed the closing branch, re-entering the loop
+      // header from outside closes that pending pass before counting the new
+      // header execution.
+      if (!active.prev_in_body && inst.pc.address == edge.target_addr &&
+          active.stats.total_inst_count > 0) {
+        flush(edge, active.stats);
+      }
+
+      active.stats.total_inst_count++;
+      active.stats.total_duration += inst.duration;
+      active.stats.total_stall += inst.stall;
+      active.stats.total_idle += idle;
+
+      if (taken_back_edge && *taken_back_edge == edge) {
+        flush(edge, active.stats);
+        active.prev_in_body = true;
+        active.prev_at_closing_branch = false;
+      } else {
+        active.prev_in_body = true;
+        active.prev_at_closing_branch = (inst.pc.address == edge.source_addr);
       }
     }
   }
 
-  // Flush any remaining active iterations (the last iteration that didn't
-  // end with a back-edge jump).
-  for (auto& [edge, pass] : active_iters)
-    if (pass.total_inst_count > 0) flush(edge, pass);
+  // Flush any remaining nonempty active pass (e.g. a trailing partial pass or
+  // a final pass ending at wave end).
+  for (auto& [edge, active] : active_iters)
+    if (active.stats.total_inst_count > 0) flush(edge, active.stats);
 
   // Collect loops with >= 2 iterations
   for (auto& [edge, stats] : loop_map) {

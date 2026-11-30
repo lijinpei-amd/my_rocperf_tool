@@ -350,11 +350,20 @@ TEST(LoopProfileTest, OuterLoopsBubbleIsPerOuterIteration) {
       EXPECT_DOUBLE_EQ(metrics.summary.avg_bubble, metrics.summary.avg_dur);
       if (loop.back_edge == kOuter) {
         EXPECT_EQ(loop.stats.iteration_count, 2u);
+        EXPECT_EQ(loop.stats.total_duration, 22u * kDuration);
         EXPECT_EQ(row_at(metrics, kOuterHeader).n, 2u);
         EXPECT_EQ(row_at(metrics, kInnerHeader).n, 2 * 3u);
         // 2 passes of 11 records, over 2 iterations rather than the inner
         // body's n of 6.
+        EXPECT_DOUBLE_EQ(metrics.summary.avg_dur, 11.0 * kDuration);
         EXPECT_DOUBLE_EQ(metrics.summary.avg_bubble, 11.0 * kDuration);
+      } else {
+        EXPECT_EQ(loop.stats.iteration_count, 6u);
+        EXPECT_EQ(loop.stats.total_duration, 18u * kDuration);
+        EXPECT_EQ(row_at(metrics, kInnerHeader).n, 6u);
+        // 6 passes of 3 records (duration 4 each): 72 total, 12 per iteration.
+        EXPECT_DOUBLE_EQ(metrics.summary.avg_dur, 3.0 * kDuration);
+        EXPECT_DOUBLE_EQ(metrics.summary.avg_bubble, 3.0 * kDuration);
       }
     }
   }

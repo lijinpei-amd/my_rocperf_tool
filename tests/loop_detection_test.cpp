@@ -158,5 +158,184 @@ TEST(DetectLoopsTest, SkipsNullPcRecords) {
   expect_body_loop(info.loops[0], 3);
 }
 
+// Re-entered inner loop (2 outer iterations x 3 inner iterations each) must
+// flush the final pass of each inner invocation instead of merging it with the
+// next invocation's first pass.
+TEST(DetectLoopsTest, ReenteredInnerLoopCountsEveryPass) {
+  constexpr uint64_t kOuterHeader = 0x200;
+  constexpr uint64_t kInnerHeader = 0x204;
+  constexpr uint64_t kInnerBranch = 0x20c;
+  constexpr uint64_t kOuterBranch = 0x210;
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kOuterHeader};
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kInnerHeader};
+
+  WaveBuilder builder;
+  for (int outer = 0; outer < 2; ++outer) {
+    builder.inst(kOuterHeader, kSalu);
+    for (int inner = 0; inner < 3; ++inner) {
+      builder.inst(kInnerHeader, kSalu)
+          .inst(kInnerHeader + 4, kSalu)
+          .inst(kInnerBranch, inner < 2 ? kJump : kNext);
+    }
+    builder.inst(kOuterBranch, outer < 1 ? kJump : kNext);
+  }
+
+  auto info = detect_loops(builder.wave());
+  ASSERT_EQ(info.loops.size(), 2u);
+  // Sorted by iteration count descending: inner (6) then outer (2).
+  EXPECT_EQ(info.loops[0].back_edge, kInner);
+  EXPECT_EQ(info.loops[0].stats.iteration_count, 6u);
+  EXPECT_EQ(info.loops[0].stats.total_inst_count, 18u);
+  EXPECT_EQ(info.loops[0].stats.total_duration, 18u * kDuration);
+
+  EXPECT_EQ(info.loops[1].back_edge, kOuter);
+  EXPECT_EQ(info.loops[1].stats.iteration_count, 2u);
+  EXPECT_EQ(info.loops[1].stats.total_inst_count, 22u);
+  EXPECT_EQ(info.loops[1].stats.total_duration, 22u * kDuration);
+}
+
+// A temporary call or out-of-line cold-block excursion leaving from mid-body
+// and returning to the middle of the body must stay in the same iteration,
+// whether the helper lies below or above the loop's address range.
+TEST(DetectLoopsTest, TemporaryOutsideRangeExcursionDoesNotOvercount) {
+  constexpr BackEdge kBody{kCodeObject, kLoopBranch, kLoopHeader};
+  // Lower-address helper: forward return jump to mid-body (no extra back-edge).
+  {
+    constexpr uint64_t kLowHelperEntry = 0x50;
+    constexpr uint64_t kLowHelperReturn = 0x54;
+    WaveBuilder builder;
+    builder.inst(kPrologue, kSalu);
+    for (int pass = 0; pass < 2; ++pass) {
+      builder.inst(kLoopHeader, kValu)
+          .inst(kLoopHeader + 4, kSalu)  // call to out-of-line helper
+          .inst(kLowHelperEntry, kSalu)
+          .inst(kLowHelperReturn, kJump)  // forward return to mid-body
+          .inst(kLoopHeader + 8, kSalu)
+          .inst(kLoopBranch, pass == 0 ? kJump : kNext);
+    }
+    builder.inst(kEpilogue, kSalu);
+
+    auto info = detect_loops(builder.wave());
+    ASSERT_EQ(info.loops.size(), 1u);
+    EXPECT_EQ(info.loops[0].back_edge, kBody);
+    EXPECT_EQ(info.loops[0].stats.iteration_count, 2u);
+    EXPECT_EQ(info.loops[0].stats.total_inst_count, 8u);
+    EXPECT_EQ(info.loops[0].stats.total_duration, 8u * kDuration);
+  }
+  // Higher-address helper: backward return jump to mid-body.
+  {
+    constexpr uint64_t kHighHelperEntry = 0x300;
+    constexpr uint64_t kHighHelperReturn = 0x304;
+    WaveBuilder builder;
+    builder.inst(kPrologue, kSalu);
+    for (int pass = 0; pass < 2; ++pass) {
+      builder.inst(kLoopHeader, kValu)
+          .inst(kLoopHeader + 4, kJump)  // jump to out-of-line helper
+          .inst(kHighHelperEntry, kSalu)
+          .inst(kHighHelperReturn, kJump)  // return to middle of loop body
+          .inst(kLoopHeader + 8, kSalu)
+          .inst(kLoopBranch, pass == 0 ? kJump : kNext);
+    }
+    builder.inst(kEpilogue, kSalu);
+
+    auto info = detect_loops(builder.wave());
+    const DetectedLoop* body_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kBody) body_loop = &loop;
+    }
+    ASSERT_NE(body_loop, nullptr);
+    EXPECT_EQ(body_loop->stats.iteration_count, 2u);
+    EXPECT_EQ(body_loop->stats.total_inst_count, 8u);
+    EXPECT_EQ(body_loop->stats.total_duration, 8u * kDuration);
+  }
+}
+
+// When an inner loop exits early (bypassing its closing branch) and is later
+// re-entered at its header from outside, the pending pass closes before the
+// new header starts a fresh pass.
+TEST(DetectLoopsTest, EarlyExitFollowedByHeaderReentryCountsEachInvocation) {
+  constexpr uint64_t kOuterHeader = 0x200;
+  constexpr uint64_t kInnerHeader = 0x204;
+  constexpr uint64_t kInnerMid = 0x208;
+  constexpr uint64_t kInnerBranch = 0x20c;
+  constexpr uint64_t kOuterBranch = 0x210;
+  constexpr BackEdge kOuter{kCodeObject, kOuterBranch, kOuterHeader};
+  constexpr BackEdge kInner{kCodeObject, kInnerBranch, kInnerHeader};
+
+  WaveBuilder builder;
+  // Outer iteration 0: inner runs 1 full pass, then exits early at kInnerMid.
+  builder.inst(kOuterHeader, kSalu)
+      .inst(kInnerHeader, kSalu)
+      .inst(kInnerMid, kSalu)
+      .inst(kInnerBranch, kJump)
+      .inst(kInnerHeader, kSalu)
+      .inst(kInnerMid, kJump)  // early exit to kOuterBranch
+      .inst(kOuterBranch, kJump);
+  // Outer iteration 1: inner re-enters at kInnerHeader and runs 2 full passes.
+  builder.inst(kOuterHeader, kSalu)
+      .inst(kInnerHeader, kSalu)
+      .inst(kInnerMid, kSalu)
+      .inst(kInnerBranch, kJump)
+      .inst(kInnerHeader, kSalu)
+      .inst(kInnerMid, kSalu)
+      .inst(kInnerBranch, kNext)
+      .inst(kOuterBranch, kNext);
+
+  auto info = detect_loops(builder.wave());
+  ASSERT_EQ(info.loops.size(), 2u);
+  EXPECT_EQ(info.loops[0].back_edge, kInner);
+  // 1 full + 1 early-exit (2 insts) + 2 full = 4 iterations, 11 insts.
+  EXPECT_EQ(info.loops[0].stats.iteration_count, 4u);
+  EXPECT_EQ(info.loops[0].stats.total_inst_count, 11u);
+
+  EXPECT_EQ(info.loops[1].back_edge, kOuter);
+  EXPECT_EQ(info.loops[1].stats.iteration_count, 2u);
+  EXPECT_EQ(info.loops[1].stats.total_inst_count, 15u);
+}
+
+TEST(DetectLoopsTest, PartialStartAndPartialEndCountPartialPasses) {
+  // Partial start: wave begins mid-body before first taken back-edge.
+  {
+    WaveBuilder builder;
+    builder.inst(kLoopHeader + 4, kValu)
+        .inst(kLoopHeader + 8, kSalu)
+        .inst(kLoopBranch, kJump)
+        .iteration(/*branch_taken=*/false)
+        .inst(kEpilogue, kSalu);
+    auto info = detect_loops(builder.wave());
+    ASSERT_EQ(info.loops.size(), 1u);
+    EXPECT_EQ(info.loops[0].stats.iteration_count, 2u);
+    EXPECT_EQ(info.loops[0].stats.total_inst_count, 7u);
+  }
+  // Partial end: wave cuts off mid-body after taken back-edge.
+  {
+    WaveBuilder builder;
+    builder.inst(kPrologue, kSalu)
+        .iteration(/*branch_taken=*/true)
+        .inst(kLoopHeader, kValu)
+        .inst(kLoopHeader + 4, kValu);
+    auto info = detect_loops(builder.wave());
+    ASSERT_EQ(info.loops.size(), 1u);
+    EXPECT_EQ(info.loops[0].stats.iteration_count, 2u);
+    EXPECT_EQ(info.loops[0].stats.total_inst_count, 6u);
+  }
+}
+
+TEST(DetectLoopsTest, SelfEdgeLoopCountsEveryExecution) {
+  constexpr BackEdge kSelf{kCodeObject, kLoopHeader, kLoopHeader};
+  for (uint32_t execs : {2u, 3u}) {
+    WaveBuilder builder;
+    for (uint32_t i = 0; i < execs; ++i)
+      builder.inst(kLoopHeader, i + 1 < execs ? kJump : kNext);
+    builder.inst(kEpilogue, kSalu);
+
+    auto info = detect_loops(builder.wave());
+    ASSERT_EQ(info.loops.size(), 1u);
+    EXPECT_EQ(info.loops[0].back_edge, kSelf);
+    EXPECT_EQ(info.loops[0].stats.iteration_count, execs);
+    EXPECT_EQ(info.loops[0].stats.total_inst_count, execs);
+  }
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool
