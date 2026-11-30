@@ -74,17 +74,43 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
   // early exit.
   using HeaderKey = std::pair<uint64_t, uint64_t>;
   llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 2>> edges_by_header;
+  llvm::DenseMap<HeaderKey, uint64_t> max_source_by_header;
+  llvm::DenseMap<HeaderKey, llvm::SmallVector<BackEdge, 1>>
+      shared_edges_by_source;
   bool has_shared_header = false;
   for (const auto& [edge, _] : loop_map) {
-    auto& list = edges_by_header[{edge.code_object_id, edge.target_addr}];
+    const HeaderKey h{edge.code_object_id, edge.target_addr};
+    auto& list = edges_by_header[h];
     list.push_back(edge);
+    auto& max_src = max_source_by_header[h];
+    if (edge.source_addr > max_src) max_src = edge.source_addr;
     if (list.size() > 1) has_shared_header = true;
   }
-  std::vector<std::pair<BackEdge, BackEdge>> exits_into;
-  auto is_exits_into = [&exits_into](const BackEdge& inner,
-                                     const BackEdge& outer) {
-    return std::find(exits_into.begin(), exits_into.end(),
-                     std::pair{inner, outer}) != exits_into.end();
+  llvm::SmallVector<HeaderKey, 4> shared_headers;
+  if (has_shared_header) {
+    for (const auto& [header, edges] : edges_by_header) {
+      if (edges.size() < 2) continue;
+      shared_headers.push_back(header);
+      for (const auto& edge : edges)
+        shared_edges_by_source[{edge.code_object_id, edge.source_addr}]
+            .push_back(edge);
+    }
+  }
+  llvm::DenseSet<std::pair<BackEdge, BackEdge>> exits_into;
+  llvm::DenseMap<BackEdge, uint64_t> non_taken_counts;
+  auto is_exits_into = [&exits_into, &non_taken_counts](const BackEdge& inner,
+                                                        const BackEdge& outer) {
+    if (exits_into.count({inner, outer}) != 0) return true;
+    if (exits_into.count({outer, inner}) != 0) return false;
+    // Tier 3 (lazy O(1) evaluation): for unexited partial-wave pairs sharing a
+    // header with no Tier 1/2 evidence and non_taken == 0 for both, treat the
+    // higher-address out-of-line back-edge as inner without materializing
+    // O(k^2) fallback pairs.
+    return inner.code_object_id == outer.code_object_id &&
+           inner.target_addr == outer.target_addr &&
+           inner.source_addr > outer.source_addr &&
+           non_taken_counts.lookup(inner) == 0 &&
+           non_taken_counts.lookup(outer) == 0;
   };
   if (has_shared_header) {
     struct HeaderPassState {
@@ -97,7 +123,6 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
     llvm::DenseMap<HeaderKey, llvm::SmallDenseSet<uint64_t, 16>> exit_pass_pcs;
     llvm::DenseMap<BackEdge, llvm::SmallDenseSet<uint64_t, 16>> taken_pass_pcs;
     llvm::DenseMap<BackEdge, llvm::SmallDenseSet<uint64_t, 16>> post_exit_pcs;
-    llvm::DenseMap<BackEdge, uint64_t> non_taken_counts;
     std::optional<rocprofiler_thread_trace_decoder_pc_t> last_jump_before_gap;
     bool in_gap = false;
 
@@ -148,12 +173,10 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
           (next_i >= wave.instructions_size ||
            is_null_pc(wave.instructions_array[next_i]));
 
-      for (const auto& [header, edges] : edges_by_header) {
-        if (edges.size() < 2) continue;
+      for (const HeaderKey& header : shared_headers) {
         auto& ps = pass_states[header];
-        const bool at_header = (header.first == inst.pc.code_object_id &&
-                                header.second == inst.pc.address);
-        bool in_any_edge = at_header;
+        const bool same_co = (header.first == inst.pc.code_object_id);
+        const bool at_header = same_co && (header.second == inst.pc.address);
         if (at_header) {
           if (auto it = seen_exit.find(header); it != seen_exit.end())
             it->second.clear();
@@ -166,33 +189,33 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
           ps.pcs.clear();
           ps.pcs.insert(inst.pc.address);
         } else {
-          for (const auto& edge : edges) {
-            if (edge.contains(inst.pc)) {
-              in_any_edge = true;
-              break;
-            }
-          }
+          const bool in_any_edge =
+              same_co && inst.pc.address >= header.second &&
+              inst.pc.address <= max_source_by_header.lookup(header);
           if (ps.active) {
-            if (in_any_edge)
-              ps.pcs.insert(inst.pc.address);
-            else
-              ps.saw_outside_all = true;
+            // Retain out-of-range same-code-object PCs (such as a cold outer
+            // exit guard laid out beyond both back-edges) on both taken passes
+            // and final exit passes, while still marking saw_outside_all.
+            if (same_co) ps.pcs.insert(inst.pc.address);
+            if (!in_any_edge) ps.saw_outside_all = true;
           }
-          if (in_any_edge) {
+          if (same_co) {
             if (auto it = seen_exit.find(header); it != seen_exit.end()) {
               for (const auto& prev_edge : it->second)
                 post_exit_pcs[prev_edge].insert(inst.pc.address);
             }
           }
         }
+      }
 
-        if (header.first != inst.pc.code_object_id) continue;
-        for (const auto& edge : edges) {
-          if (inst.pc.address != edge.source_addr) continue;
+      if (auto src_it = shared_edges_by_source.find(
+              {inst.pc.code_object_id, inst.pc.address});
+          src_it != shared_edges_by_source.end()) {
+        for (const auto& edge : src_it->second) {
+          const HeaderKey header{edge.code_object_id, edge.target_addr};
           auto& exited = seen_exit[header];
           for (const auto& prev_edge : exited) {
-            if (!(prev_edge == edge) && !is_exits_into(prev_edge, edge))
-              exits_into.emplace_back(prev_edge, edge);
+            if (!(prev_edge == edge)) exits_into.insert({prev_edge, edge});
           }
           if (taken && *taken == edge) {
             record_taken_pass(edge, header);
@@ -223,8 +246,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
     //     outer exit guard PC that belongs only to the outer loop).
     //  2. Confirmed loop-exit pass (a pass leaving all edges of this header
     //     without taking a back-edge) containing a PC exclusive to one edge's
-    //     taken passes (identifies that edge as outer regardless of trip
-    //     order).
+    //     taken passes (identifies that edge as outer regardless of trip order
+    //     or whether the guard lies inside or beyond the back-edge range).
     //  3. Asymmetric closing-branch fallthrough (one closing branch executed
     //     non-taken while the other never did).
     //  4. For partial waves cut off before any exit (where two unconditional
@@ -245,60 +268,83 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave) {
           return false;
         };
 
-    for (const auto& [header, edges] : edges_by_header) {
-      if (edges.size() < 2) continue;
-      const auto exit_it = exit_pass_pcs.find(header);
+    for (const HeaderKey& header : shared_headers) {
+      const auto& edges = edges_by_header[header];
+      bool any_post_exit = false;
+      bool any_non_taken = false;
+      for (const auto& edge : edges) {
+        if (post_exit_pcs.count(edge) != 0) any_post_exit = true;
+        if (non_taken_counts.lookup(edge) > 0) any_non_taken = true;
+      }
+      // Only exit-pass PCs present in some (but not all) edges' taken_pass_pcs
+      // can distinguish an exclusive exit guard between two edges.
+      llvm::SmallDenseSet<uint64_t, 16> discriminating_exit_pcs;
+      if (const auto exit_it = exit_pass_pcs.find(header);
+          exit_it != exit_pass_pcs.end()) {
+        for (uint64_t pc : exit_it->second) {
+          size_t count = 0;
+          for (const auto& edge : edges) {
+            const auto it_e = taken_pass_pcs.find(edge);
+            if (it_e != taken_pass_pcs.end() && it_e->second.count(pc) != 0)
+              ++count;
+          }
+          if (count > 0 && count < edges.size())
+            discriminating_exit_pcs.insert(pc);
+        }
+      }
+      if (!any_post_exit && discriminating_exit_pcs.empty() && !any_non_taken)
+        continue;
+
       for (size_t a = 0; a < edges.size(); ++a) {
         for (size_t b = a + 1; b < edges.size(); ++b) {
           const BackEdge& ea = edges[a];
           const BackEdge& eb = edges[b];
-          if (is_exits_into(ea, eb) || is_exits_into(eb, ea)) continue;
+          if (exits_into.count({ea, eb}) != 0 ||
+              exits_into.count({eb, ea}) != 0)
+            continue;
 
           // Tier 1b: post-exit PCs after ea/eb non-taken into exclusive PC.
-          const auto post_a = post_exit_pcs.find(ea);
-          const auto post_b = post_exit_pcs.find(eb);
-          const bool a_exits_to_b = post_a != post_exit_pcs.end() &&
-                                    has_exclusive_pc(post_a->second, eb, ea);
-          const bool b_exits_to_a = post_b != post_exit_pcs.end() &&
-                                    has_exclusive_pc(post_b->second, ea, eb);
-          if (a_exits_to_b && !b_exits_to_a) {
-            exits_into.emplace_back(ea, eb);
-            continue;
-          }
-          if (b_exits_to_a && !a_exits_to_b) {
-            exits_into.emplace_back(eb, ea);
-            continue;
+          if (any_post_exit) {
+            const auto post_a = post_exit_pcs.find(ea);
+            const auto post_b = post_exit_pcs.find(eb);
+            const bool a_exits_to_b = post_a != post_exit_pcs.end() &&
+                                      has_exclusive_pc(post_a->second, eb, ea);
+            const bool b_exits_to_a = post_b != post_exit_pcs.end() &&
+                                      has_exclusive_pc(post_b->second, ea, eb);
+            if (a_exits_to_b && !b_exits_to_a) {
+              exits_into.insert({ea, eb});
+              continue;
+            }
+            if (b_exits_to_a && !a_exits_to_b) {
+              exits_into.insert({eb, ea});
+              continue;
+            }
           }
 
           // Tier 2a: confirmed exit-pass exclusive PC.
-          if (exit_it != exit_pass_pcs.end()) {
+          if (!discriminating_exit_pcs.empty()) {
             const bool b_only_on_exit =
-                has_exclusive_pc(exit_it->second, eb, ea);
+                has_exclusive_pc(discriminating_exit_pcs, eb, ea);
             const bool a_only_on_exit =
-                has_exclusive_pc(exit_it->second, ea, eb);
+                has_exclusive_pc(discriminating_exit_pcs, ea, eb);
             if (b_only_on_exit && !a_only_on_exit) {
-              exits_into.emplace_back(ea, eb);
+              exits_into.insert({ea, eb});
               continue;
             }
             if (a_only_on_exit && !b_only_on_exit) {
-              exits_into.emplace_back(eb, ea);
+              exits_into.insert({eb, ea});
               continue;
             }
           }
 
           // Tier 2b: asymmetric closing-branch non-taken.
-          const uint64_t nta = non_taken_counts.lookup(ea);
-          const uint64_t ntb = non_taken_counts.lookup(eb);
-          if (nta == 0 && ntb > 0) {
-            exits_into.emplace_back(ea, eb);
-          } else if (ntb == 0 && nta > 0) {
-            exits_into.emplace_back(eb, ea);
-          } else if (nta == 0 && ntb == 0) {
-            // Tier 3: unexited partial-wave fallback.
-            if (ea.source_addr > eb.source_addr)
-              exits_into.emplace_back(ea, eb);
-            else if (eb.source_addr > ea.source_addr)
-              exits_into.emplace_back(eb, ea);
+          if (any_non_taken) {
+            const uint64_t nta = non_taken_counts.lookup(ea);
+            const uint64_t ntb = non_taken_counts.lookup(eb);
+            if (nta == 0 && ntb > 0)
+              exits_into.insert({ea, eb});
+            else if (ntb == 0 && nta > 0)
+              exits_into.insert({eb, ea});
           }
         }
       }

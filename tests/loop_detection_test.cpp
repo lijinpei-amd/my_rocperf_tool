@@ -1090,5 +1090,96 @@ TEST(DetectLoopsTest, SharedHeaderLargeStraightLineBodyCountsAccurately) {
   EXPECT_EQ(info.loops[1].stats.total_inst_count, 6u * (kBodyInsts + 1u) + 2u);
 }
 
+// Moving an outer-loop exit guard outside both shared-header back-edges'
+// numeric ranges (0x120 vs 0x10c) must preserve 6 inner passes and 2 outer
+// passes identically.
+TEST(DetectLoopsTest, ColdOutOfRangeOuterGuardPreservesSharedHeaderNesting) {
+  constexpr uint64_t kSharedHeader = 0x100;
+  constexpr uint64_t kInnerLatch = 0x104;
+  constexpr uint64_t kOuterLatch = 0x110;
+  constexpr uint64_t kAfterLoops = 0x124;
+  constexpr BackEdge kInner{kCodeObject, kInnerLatch, kSharedHeader};
+  constexpr BackEdge kOuter{kCodeObject, kOuterLatch, kSharedHeader};
+
+  for (bool cold : {false, true}) {
+    SCOPED_TRACE(cold ? "cold_0x120" : "inline_0x10c");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto add = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+      inst.duration = kDuration;
+    };
+
+    for (int outer = 0; outer < 2; ++outer) {
+      for (int inner = 0; inner < 3; ++inner) {
+        if (inner < 2) {
+          add(kSharedHeader, kNext);
+          add(kInnerLatch, kJump);
+        } else {
+          add(kSharedHeader, kJump);
+        }
+      }
+      if (cold) {
+        add(0x120, outer == 0 ? kJump : kNext);
+      } else {
+        add(0x10c, outer == 0 ? kNext : kJump);
+      }
+      if (outer == 0)
+        add(kOuterLatch, kJump);
+      else
+        add(kAfterLoops, kSalu);
+    }
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave);
+    const DetectedLoop* inner_loop = nullptr;
+    const DetectedLoop* outer_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == kInner) inner_loop = &loop;
+      if (loop.back_edge == kOuter) outer_loop = &loop;
+    }
+    ASSERT_NE(inner_loop, nullptr);
+    ASSERT_NE(outer_loop, nullptr);
+    EXPECT_EQ(inner_loop->stats.iteration_count, 6u);
+    EXPECT_EQ(outer_loop->stats.iteration_count, 2u);
+  }
+}
+
+// Many distinct latches returning to a single shared header (256 back-edges in
+// 514 records) must stay fast via indexed directed-pair lookups.
+TEST(DetectLoopsTest, ManySharedHeaderLatchesCompleteWithoutQuadraticBlowup) {
+  constexpr unsigned kLatches = 256;
+  constexpr uint64_t kHeader = 0x100;
+  std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+  insts.reserve(2u * kLatches + 2u);
+  auto add = [&](uint64_t addr,
+                 rocprofiler_thread_trace_decoder_inst_category_t cat) {
+    auto& inst = insts.emplace_back();
+    inst.pc = {addr, kCodeObject};
+    inst.category = cat;
+    inst.time = static_cast<int64_t>(insts.size() - 1) * kDuration;
+    inst.duration = kDuration;
+  };
+  for (unsigned b = 0; b < kLatches; ++b) {
+    add(kHeader, kJump);
+    add(0x108u + 4u * b, kJump);
+  }
+  add(kHeader, kJump);
+  add(0x108u + 4u * kLatches, kSalu);
+
+  rocprofiler_thread_trace_decoder_wave_t wave{};
+  wave.instructions_array = insts.data();
+  wave.instructions_size = insts.size();
+
+  auto info = detect_loops(wave);
+  EXPECT_EQ(info.loops.size(), kLatches);
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool

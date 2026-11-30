@@ -46,3 +46,13 @@ endif()
 list(REMOVE_AT _ttd_sources ${_ttd_stitch_idx})
 list(INSERT _ttd_sources ${_ttd_stitch_idx} "${_ttd_patched_stitch}")
 set_target_properties(rocprof-trace-decoder-objects PROPERTIES SOURCES "${_ttd_sources}")
+target_link_libraries(rocprof-trace-decoder-static INTERFACE pthread)
+set_target_properties(rocprof-trace-decoder PROPERTIES EXCLUDE_FROM_ALL FALSE)
+# Header-only interface for libmy_rocperf_tool.so, which uses trace_decoder_types.h
+# without calling any decoder runtime symbol. Keeping librocprof-trace-decoder.so
+# out of libmy_rocperf_tool.so and load_issue_stall's DT_NEEDED ensures the CLI
+# links our provenance-patched rocprof-trace-decoder-static privately and cannot
+# abort if a stock librocprof-trace-decoder.so appears earlier on LD_LIBRARY_PATH.
+add_library(rocprof-trace-decoder-headers INTERFACE)
+target_include_directories(rocprof-trace-decoder-headers INTERFACE
+    "${TTD_PROJECT_SOURCE_DIR}/include")

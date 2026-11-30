@@ -257,7 +257,10 @@ inline void notify_stitch_required_failure(pcinfo_t pc)
                         }
 
                         // Edge case: First instruction is s_barrier
-                        if (line->cat == InstCategory::GFX9_BARRIER && inst_index < insts.size())
+                        if (line->cat == InstCategory::GFX9_BARRIER &&
+                            inst.category == WaveInstCategory::MSG &&
+                            inst_index < insts.size() &&
+                            insts.at(inst_index).category == WaveInstCategory::IMMED)
                         {
                             insts.at(inst_index).pc = inst.pc;
                             inst_index++;
@@ -345,12 +348,25 @@ inline void notify_stitch_required_failure(pcinfo_t pc)
         }")
   _apply_unique_replace(_src "${_old_3}" "${_new_3}" "stitchWave-branch-jump")
 
-  # Hunk 4: Clear next_failed_pc when try_match_swapped reassigns next = line,
-  # and update in_mismatch_scan on bMatched.
-  set(_old_4 "                insts.at(inst_index + 1) = temp;
+  # Hunk 4: Reuse the already-fetched successor `next` for gfx9 swap matching
+  # instead of calling try_match_swapped() (which re-fetches line->next uncaught
+  # and throws out of stitchWave when line is at the end of .text), clear
+  # next_failed_pc when next = line, and update in_mismatch_scan on bMatched.
+  set(_old_4 "            if (gfxip == 9 && insts.size() > inst_index + 1 &&
+                pctranslator->try_match_swapped(inst, insts.at(inst_index + 1), *line))
+            {
+                Instruction temp = insts.at(inst_index);
+                insts.at(inst_index) = insts.at(inst_index + 1);
+                insts.at(inst_index + 1) = temp;
                 next = line;
             }")
-  set(_new_4 "                insts.at(inst_index + 1) = temp;
+  set(_new_4 "            if (gfxip == 9 && next && insts.size() > inst_index + 1 &&
+                insts.at(inst_index + 1).category == line->cat &&
+                inst.category == next->cat)
+            {
+                Instruction temp = insts.at(inst_index);
+                insts.at(inst_index) = insts.at(inst_index + 1);
+                insts.at(inst_index + 1) = temp;
                 next = line;
                 next_failed_pc.reset();
             }")

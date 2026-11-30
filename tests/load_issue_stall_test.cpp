@@ -3,6 +3,9 @@
 #include "my_rocperf_tool/disassembler.h"
 #include "synthetic_wave.h"
 
+#include "stitch/stitch.hpp"
+#include "trace_parser.hpp"
+
 #include "gtest/gtest.h"
 
 #include "llvm/Support/Error.h"
@@ -2369,6 +2372,221 @@ TEST_F(LoadIssueStallTest,
       EXPECT_EQ(err.find("contained no loop"), std::string::npos) << err;
     }
     fs::remove_all(dir);
+  }
+}
+
+namespace {
+class NativeStitchCodeService : public ICodeServicer {
+ public:
+  NativeStitchCodeService(rocprof_trace_decoder_isa_callback_t isa_cb,
+                          void* userdata)
+      : isa_cb_(isa_cb), userdata_(userdata), buf_(64, '\0') {}
+
+  assemblyLine GetInstruction(pcinfo_t pc, int gfxip) override {
+    uint64_t isa_len = buf_.size();
+    uint64_t memsize = 0;
+    auto status = isa_cb_(buf_.data(), &memsize, &isa_len, pc, userdata_);
+    if (status ==
+        ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_OUT_OF_RESOURCES) {
+      if (buf_.size() < isa_len) buf_.resize(isa_len);
+      status = isa_cb_(buf_.data(), &memsize, &isa_len, pc, userdata_);
+    }
+    if (status != ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS)
+      throw std::invalid_argument("ISA callback error");
+    assemblyLine isa;
+    isa.addr = pc;
+    isa.line = buf_.substr(0, isa_len);
+    isa.next = {isa.addr.address + memsize, isa.addr.code_object_id};
+    isa.cat = Trie::inst_type(isa.line, gfxip);
+    return isa;
+  }
+
+ private:
+  rocprof_trace_decoder_isa_callback_t const isa_cb_;
+  void* const userdata_;
+  std::string buf_;
+};
+}  // namespace
+
+// Drive the real provenance-instrumented Stitcher through run_cli so disabling
+// production required-failure notifications fails committed unit tests.
+TEST_F(
+    LoadIssueStallTest,
+    NativeStitcherReportsExplicitPcAndMissingInstFailuresWhilePreservingSpeculative) {
+  auto run_native = [&](const std::string& fixture_name, int gfxip,
+                        std::function<void(WaveDataInternal&)> build_wave,
+                        ReportKind kind = ReportKind::StaticInst) {
+    auto dir = root_ / ("native_" + fixture_name + "_" +
+                        std::to_string(static_cast<int>(kind)));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    fs::copy_file(fixture_code_object_path(fixture_name),
+                  dir / ("run_gfx942_code_object_id_1.out"));
+    std::ofstream(dir / "run_1_shader_engine_0_1.att", std::ios::binary)
+        << "ok";
+
+    ReportConfig cfg;
+    cfg.report = kind;
+    cfg.aggregate = AggregateScope::All;
+    cfg.format = ReportFormat::Json;
+    WaveAnalysisOptions wopts;
+    wopts.detect_loops =
+        (kind == ReportKind::LoopSummary || kind == ReportKind::LoopDetail);
+    wopts.aggregate = AggregateScope::All;
+    if (kind == ReportKind::StaticInst)
+      wopts.inst_profile = InstProfileKind::Static;
+    else if (kind == ReportKind::DynamicInst)
+      wopts.inst_profile = InstProfileKind::Dynamic;
+
+    RunResult res;
+    CliRunOptions opts;
+    opts.jobs = 1;
+    opts.stdout_sink = [&](std::string_view s) { res.out += s; };
+    opts.stderr_sink = [&](std::string_view s) { res.err += s; };
+    opts.flush_stdout = [] {};
+    opts.decode_fn = [gfxip, &build_wave](
+                         rocprof_trace_decoder_se_data_callback_t,
+                         rocprof_trace_decoder_trace_callback_t trace_cb,
+                         rocprof_trace_decoder_isa_callback_t isa_cb,
+                         void* userdata) {
+      auto svc = std::make_shared<NativeStitchCodeService>(isa_cb, userdata);
+      Stitcher stitcher(svc, trace_cb, userdata);
+      stitcher.setgfxip(gfxip);
+      WaveDataInternal wave(0, 0, 0, 0, {0, 1}, false);
+      wave.bIsComplete = true;
+      build_wave(wave);
+      try {
+        stitcher.stitch(wave);
+      } catch (const std::exception&) {
+        return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_ERROR_INVALID_SHADER_DATA;
+      }
+      return ROCPROFILER_THREAD_TRACE_DECODER_STATUS_SUCCESS;
+    };
+    res.exit_code = run_cli(dir.string(), cfg, wopts, opts);
+    fs::remove_all(dir);
+    return res;
+  };
+
+  // 1. Explicit pc_info pointing at `s_cbranch_join s0` (0x10: valid LLVM
+  //    instruction that fails PCTranslator::getjump_loc) and explicit pc_info
+  //    pointing past .text (0x18) BOTH fail even though Stitcher recovers all
+  //    3 wave records at 0x08/0x0c; valid control (0x08) succeeds.
+  {
+    auto ok =
+        run_native("gfx942_explicit_reg_branch", 9, [](WaveDataInternal& w) {
+          w.pc_infos.clear();
+          w.pc_infos.emplace_back(0, pcinfo_t{0x04, 1});
+          w.pc_infos.emplace_back(1, pcinfo_t{0x08, 1});
+          w.instructions.emplace_back(0, WaveInstCategory::JUMP, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::NEXT, 4, 0);
+          w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+        });
+    EXPECT_EQ(ok.exit_code, 0) << ok.err;
+    EXPECT_NE(ok.err.find("[summary] 1 trace(s), 1 waves, 3 instructions"),
+              std::string::npos)
+        << ok.err;
+
+    for (uint64_t bad_pc : {uint64_t{0x10}, uint64_t{0x18}}) {
+      SCOPED_TRACE(bad_pc);
+      auto bad = run_native(
+          "gfx942_explicit_reg_branch", 9,
+          [bad_pc](WaveDataInternal& w) {
+            w.pc_infos.clear();
+            w.pc_infos.emplace_back(0, pcinfo_t{0x04, 1});
+            w.pc_infos.emplace_back(1, pcinfo_t{bad_pc, 1});
+            w.instructions.emplace_back(0, WaveInstCategory::JUMP, 4, 0);
+            w.instructions.emplace_back(4, WaveInstCategory::NEXT, 4, 0);
+            w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+          },
+          ReportKind::None);
+      EXPECT_EQ(bad.exit_code, 1) << bad.err;
+      EXPECT_NE(bad.err.find("code object decode failed:"), std::string::npos)
+          << bad.err;
+    }
+  }
+
+  // 2. Explicit gfx9 s_barrier at 0x0:
+  //    - IMMED + VALU with `s_barrier; v_nop` attributes both 0x0 and 0x4.
+  //    - IMMED + VALU with `s_barrier` only (v_nop removed) fails with exit 1.
+  //    - MSG + IMMED with `s_barrier` only pairs both at 0x0 and exits 0.
+  {
+    auto ok_valu =
+        run_native("gfx942_barrier_valu", 9, [](WaveDataInternal& w) {
+          w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::VALU, 4, 0);
+        });
+    EXPECT_EQ(ok_valu.exit_code, 0) << ok_valu.err;
+    EXPECT_NE(ok_valu.out.find("\"v_nop\""), std::string::npos) << ok_valu.out;
+    EXPECT_NE(ok_valu.out.find("\"s_barrier\""), std::string::npos)
+        << ok_valu.out;
+
+    auto bad_missing =
+        run_native("gfx942_barrier_only", 9, [](WaveDataInternal& w) {
+          w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::VALU, 4, 0);
+        });
+    EXPECT_EQ(bad_missing.exit_code, 1) << bad_missing.err;
+    EXPECT_NE(bad_missing.err.find("vaddr 0x4 is outside every .text section"),
+              std::string::npos)
+        << bad_missing.err;
+
+    auto ok_pair =
+        run_native("gfx942_barrier_only", 9, [](WaveDataInternal& w) {
+          w.instructions.emplace_back(0, WaveInstCategory::MSG, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
+        });
+    EXPECT_EQ(ok_pair.exit_code, 0) << ok_pair.err;
+    EXPECT_NE(ok_pair.out.find("\"s_barrier\""), std::string::npos)
+        << ok_pair.out;
+  }
+
+  // 3. Speculative gfx9 swap check at final s_endpgm (IMMED, SALU, IMMED) must
+  //    reuse already-fetched `next` without throwing and preserve the wave.
+  {
+    auto swap_res = run_native("gfx942_swap_end", 9, [](WaveDataInternal& w) {
+      w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+      w.instructions.emplace_back(4, WaveInstCategory::SALU, 4, 0);
+      w.instructions.emplace_back(8, WaveInstCategory::IMMED, 4, 0);
+    });
+    EXPECT_EQ(swap_res.exit_code, 0) << swap_res.err;
+    EXPECT_NE(swap_res.err.find("Stitch Incomplete"), std::string::npos)
+        << swap_res.err;
+    EXPECT_NE(
+        swap_res.err.find("[summary] 1 trace(s), 1 waves, 1 instructions"),
+        std::string::npos)
+        << swap_res.err;
+  }
+
+  // 4. Taken branch at end of .text jumping to valid target 0x0 followed by
+  //    mismatched SALU must not fail over its discarded sequential read at 0xc.
+  {
+    auto branch_res =
+        run_native("gfx942_branch_end", 9, [](WaveDataInternal& w) {
+          w.pc_infos.clear();
+          w.pc_infos.emplace_back(0, pcinfo_t{0x04, 1});
+          w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::JUMP, 4, 0);
+          w.instructions.emplace_back(8, WaveInstCategory::SALU, 4, 0);
+        });
+    EXPECT_EQ(branch_res.exit_code, 0) << branch_res.err;
+    EXPECT_NE(
+        branch_res.err.find("[summary] 1 trace(s), 1 waves, 2 instructions"),
+        std::string::npos)
+        << branch_res.err;
+  }
+
+  // 5. Missing s_endpgm after 34 s_delay_alu + export through native Stitcher
+  //    fails cleanly via consumed next_failed_pc with !in_mismatch_scan.
+  {
+    auto skip_res =
+        run_native("gfx1200_skip_chain", 12, [](WaveDataInternal& w) {
+          w.instructions.emplace_back(0, WaveInstCategory::IMMED, 4, 0);
+          w.instructions.emplace_back(4, WaveInstCategory::IMMED, 4, 0);
+        });
+    EXPECT_EQ(skip_res.exit_code, 1) << skip_res.err;
+    EXPECT_NE(skip_res.err.find("vaddr 0x94 is outside every .text section"),
+              std::string::npos)
+        << skip_res.err;
   }
 }
 

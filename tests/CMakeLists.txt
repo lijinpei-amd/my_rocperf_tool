@@ -38,6 +38,11 @@ add_test_code_object(gfx942_empty_text gfx942)
 add_test_code_object(gfx950 gfx950)
 add_test_code_object(gfx1200 gfx1200)
 add_test_code_object(gfx1200_skip_chain gfx1200)
+add_test_code_object(gfx942_explicit_reg_branch gfx942)
+add_test_code_object(gfx942_barrier_only gfx942)
+add_test_code_object(gfx942_barrier_valu gfx942)
+add_test_code_object(gfx942_swap_end gfx942)
+add_test_code_object(gfx942_branch_end gfx942)
 # The address changes match section names as assembled, before the rename.
 add_test_code_object(gfx942_two_texts gfx942
     --change-section-address .text=0x2000
@@ -85,6 +90,8 @@ add_executable(my_rocperf_tool_tests
     wave_analysis_test.cpp
     )
 add_dependencies(my_rocperf_tool_tests test_code_objects)
+target_include_directories(my_rocperf_tool_tests PRIVATE
+    "${TTD_PROJECT_SOURCE_DIR}/source")
 target_compile_definitions(my_rocperf_tool_tests PRIVATE
     TEST_CODE_OBJECT_DIR="${test_code_object_dir}")
 target_link_libraries(my_rocperf_tool_tests GTest::gtest_main my_rocperf_tool load_issue_stall_runner)

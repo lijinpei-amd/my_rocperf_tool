@@ -276,7 +276,23 @@ void on_stitch_required_isa_failure(rocprofiler_thread_trace_decoder_pc_t pc,
     }
   }
   auto err = obj->try_size_at(pc.address);
-  if (!err) ctx.code_object_decode_error = llvm::toString(err.takeError());
+  if (!err) {
+    ctx.code_object_decode_error = llvm::toString(err.takeError());
+    return;
+  }
+  // LLVM decoded the instruction cleanly, but the stitcher itself failed to
+  // resolve/parse it (e.g. a branch instruction with a non-immediate operand
+  // such as `s_cbranch_join s0` failing PCTranslator::getjump_loc). Never
+  // discard a required stitcher failure.
+  auto text = obj->try_text_at(pc.address);
+  if (text) {
+    ctx.code_object_decode_error = fmt::format(
+        "trace decoder failed to parse instruction '{}' at vaddr 0x{:x} "
+        "in code object id {}",
+        *text, pc.address, pc.code_object_id);
+  } else {
+    ctx.code_object_decode_error = llvm::toString(text.takeError());
+  }
 }
 
 struct ScopedStitchProvenanceObserver {
