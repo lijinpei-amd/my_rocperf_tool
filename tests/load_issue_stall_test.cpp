@@ -3435,14 +3435,15 @@ TEST_F(
               anchor_mode == 1
                   ? (svc->code.size() - 2)
                   : (anchor_mode == 2
-                         ? (mode == 'w' ? static_cast<size_t>(kWaits / 2)
-                                        : static_cast<size_t>(2 * (kWaits / 2)))
+                         ? (mode == 'w'
+                                ? static_cast<size_t>(kWaits / 2)
+                                : static_cast<size_t>(2 * (kWaits / 2) - 1))
                          : svc->code.size());
           for (size_t i = 0; i < svc->code.size(); ++i) {
-            if (mode == 'o' && svc->code[i] == "s_barrier_wait 0") continue;
             if (i == anchor_code_idx)
               w.pc_infos.push_back(
                   {w.instructions.size(), {static_cast<uint64_t>(4 * i), 1}});
+            if (mode == 'o' && svc->code[i] == "s_barrier_wait 0") continue;
             const auto cat =
                 (i == svc->code.size() - 1)
                     ? WaveInstCategory::MSG
