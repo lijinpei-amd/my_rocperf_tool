@@ -4771,10 +4771,9 @@ TEST_F(LoadIssueStallTest, Gfx12ContextSaveRestoreAndDirectCallWaitRecovery) {
       SCOPED_TRACE(
           (ambiguous_mode ? std::string("ambig-") : std::string("est-")) +
           std::to_string(filter_simd));
-      const fs::path dir =
-          fs::temp_directory_path() / ("rocperf_simd_wait_filter_" +
-                                       std::to_string(ambiguous_mode ? 1 : 0) +
-                                       "_" + std::to_string(filter_simd + 2));
+      const fs::path dir = root_ / ("simd_wait_filter_" +
+                                    std::to_string(ambiguous_mode ? 1 : 0) +
+                                    "_" + std::to_string(filter_simd + 2));
       fs::remove_all(dir);
       fs::create_directories(dir);
       fs::copy_file(fixture_code_object_path("gfx1200_barwait_dual"),
@@ -4843,8 +4842,7 @@ TEST_F(LoadIssueStallTest, Gfx12ContextSaveRestoreAndDirectCallWaitRecovery) {
   // Mixed SIMD 0 (13-cycle estimated wait) + SIMD 1 (25-cycle estimated
   // wait) with --simd=0 must report only SIMD 0's 13 cycles.
   {
-    const fs::path dir =
-        fs::temp_directory_path() / "rocperf_simd_wait_filter_mixed";
+    const fs::path dir = root_ / "simd_wait_filter_mixed";
     fs::remove_all(dir);
     fs::create_directories(dir);
     fs::copy_file(fixture_code_object_path("gfx1200_barwait_dual"),
@@ -5050,6 +5048,61 @@ TEST_F(LoadIssueStallTest, Gfx12ContextSaveRestoreAndDirectCallWaitRecovery) {
           << res.out;
     } else {
       EXPECT_EQ(res.err.find("clamped"), std::string::npos) << res.err;
+    }
+  }
+
+  // Restoring at a loop's conditional branch on its second (or N-th) visit
+  // must not terminate lookahead on the first visit to that branch PC and must
+  // preserve every loop-body s_nop execution.
+  for (int iters : {1, 2, 3, 4}) {
+    for (bool with_cwsr : {false, true}) {
+      SCOPED_TRACE("iters=" + std::to_string(iters) +
+                   (with_cwsr ? "_cwsr" : "_plain"));
+      auto svc = std::make_shared<InlineCodeSvc>();
+      svc->code = {"s_nop 0", "s_barrier_wait 0", "s_nop 0",
+                   "s_cbranch_scc0 -2", "s_endpgm"};
+      Stitcher stitcher(svc, noop_stitch_cb, nullptr);
+      stitcher.setgfxip(12);
+      WaveDataInternal w(0, 0, 0, 0, {0u, 1}, true);
+      w.bIsComplete = true;
+      w.begin_time = 0;
+      int t = 4;
+      w.instructions.emplace_back(t, WaveInstCategory::IMMED, 1, 0);
+      t += 16;
+      for (int k = 0; k < iters; ++k) {
+        w.instructions.emplace_back(t, WaveInstCategory::IMMED, 1, 0);
+        t += 4;
+        if (k + 1 == iters && with_cwsr) {
+          w.instructions.emplace_back(t, WaveInstCategory::TRAP, 17, 0);
+          t += 20;
+          w.pc_infos.push_back({w.instructions.size(), {12u, 1}});
+        }
+        w.instructions.emplace_back(
+            t, k + 1 < iters ? WaveInstCategory::JUMP : WaveInstCategory::NEXT,
+            1, 0);
+        t += 4;
+      }
+      w.instructions.emplace_back(t, WaveInstCategory::MSG, 3, 0);
+      w.end_time = t + 4;
+      stitcher.stitch(w);
+
+      std::vector<uint64_t> expected = {0u, 4u};
+      for (int k = 0; k < iters; ++k) {
+        expected.push_back(8u);
+        if (k + 1 == iters && with_cwsr) expected.push_back(0u);
+        expected.push_back(12u);
+      }
+      expected.push_back(16u);
+      ASSERT_EQ(w.instructions.size(), expected.size());
+      for (size_t i = 0; i < expected.size(); ++i) {
+        if (with_cwsr && w.instructions[i].category == WaveInstCategory::TRAP) {
+          EXPECT_EQ(w.instructions[i].pc.code_object_id, 0u);
+          EXPECT_EQ(w.instructions[i].pc.address, 0u);
+        } else {
+          EXPECT_EQ(w.instructions[i].pc.code_object_id, 1u);
+          EXPECT_EQ(w.instructions[i].pc.address, expected[i]);
+        }
+      }
     }
   }
 }
@@ -5351,6 +5404,44 @@ TEST_F(LoadIssueStallTest, Gfx12AlternatingWaitValuLookaheadStaysLinear) {
       EXPECT_LE(my_rocperf_tool_last_stitch_wait_lookahead_steps(),
                 static_cast<uint64_t>(16u * w.instructions.size()));
     }
+  }
+}
+
+// Alternating gfx12 s_barrier_wait 0 and v_nop pairs followed by a conditional
+// branch (s_cbranch_scc0) before s_endpgm must still bound lookahead to O(N)
+// steps instead of disabling bounds and exploring O(N^2) (~1.31M steps / 135
+// MiB at 1024 pairs).
+TEST_F(LoadIssueStallTest,
+       Gfx12AlternatingWaitValuWithBranchLookaheadStaysLinear) {
+  for (int n : {256, 512, 1024}) {
+    SCOPED_TRACE(n);
+    auto svc = std::make_shared<InlineCodeSvc>();
+    Stitcher stitcher(svc, noop_stitch_cb, nullptr);
+    stitcher.setgfxip(12);
+    WaveDataInternal w(0, 0, 0, 0, {0, 1}, true);
+    w.bIsComplete = true;
+    int t = 3;
+    for (int i = 0; i < n; ++i) {
+      svc->code.emplace_back("s_barrier_wait 0");
+      svc->code.emplace_back("v_nop");
+      w.instructions.emplace_back(t, WaveInstCategory::IMMED, 1, 0);
+      w.instructions.emplace_back(t + 2, WaveInstCategory::VALU, 1, 0);
+      t += 5;
+    }
+    svc->code.emplace_back("s_cbranch_scc0 " + std::to_string(-(2 * n + 1)));
+    w.instructions.emplace_back(t, WaveInstCategory::NEXT, 1, 0);
+    t += 4;
+    svc->code.emplace_back("s_endpgm");
+    w.instructions.emplace_back(t, WaveInstCategory::MSG, 4, 0);
+    w.end_time = t + 4;
+    stitcher.stitch(w);
+    ASSERT_EQ(w.instructions.size(), svc->code.size());
+    for (size_t i = 0; i < w.instructions.size(); ++i) {
+      EXPECT_EQ(w.instructions[i].pc.code_object_id, 1u);
+      EXPECT_EQ(w.instructions[i].pc.address, 4u * i);
+    }
+    EXPECT_LE(my_rocperf_tool_last_stitch_wait_lookahead_steps(),
+              static_cast<uint64_t>(16u * w.instructions.size()));
   }
 }
 

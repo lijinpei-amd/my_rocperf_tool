@@ -3482,6 +3482,142 @@ TEST(DetectLoopsTest,
   }
 }
 
+// A callee entering at its loop test (0x104) and exiting early from the test
+// (before the latch 0x108 -> 0x100) must still count separate invocations
+// (2*N passes / 16*N cycles for 1..3 calls), while relocating a cold block
+// below the header (0x50 vs 0x150) must keep 0x108 -> 0x100 at 2 passes / 28
+// cycles.
+TEST(DetectLoopsTest,
+     EarlyExitCalleeInvocationsAndColdBlockLayoutStayAccurate) {
+  constexpr uint64_t kCalleeCo = kCodeObject + 1u;
+  constexpr BackEdge kCalleeLoop{kCalleeCo, 0x108, 0x100};
+
+  for (unsigned calls : {1u, 2u, 3u}) {
+    SCOPED_TRACE(calls);
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat,
+                   uint64_t co = kCodeObject) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, co};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    for (unsigned c = 0; c < calls; ++c) {
+      rec(0x10 + c * 8u, kSalu, kCodeObject);
+      rec(0x14 + c * 8u, kJump, kCodeObject);
+      rec(0x80, kSalu, kCalleeCo);
+      rec(0x84, kJump, kCalleeCo);
+      rec(0x104, kNext, kCalleeCo);
+      rec(0x108, kJump, kCalleeCo);
+      rec(0x100, kSalu, kCalleeCo);
+      rec(0x104, kJump, kCalleeCo);
+      rec(0x10c, kJump, kCalleeCo);
+    }
+    rec(0x40, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED, kCodeObject);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    ASSERT_EQ(info.loops.size(), 1u);
+    EXPECT_EQ(info.loops[0].back_edge, kCalleeLoop);
+    EXPECT_EQ(info.loops[0].stats.iteration_count, 2u * calls);
+    EXPECT_EQ(info.loops[0].stats.total_duration, 16u * calls);
+  }
+
+  // Cold block at 0x50 (< header 0x100) vs 0x150 (> latch 0x108): both must
+  // report identical 2 passes / 28 cycles for 0x108 -> 0x100.
+  for (uint64_t cold_base : {0x50u, 0x150u}) {
+    SCOPED_TRACE(cold_base);
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    rec(0x20, kSalu);
+    rec(0x24, kSalu);
+    rec(0x28, kJump);
+    rec(0x104, kSalu);
+    rec(0x108, kNext);
+    rec(0x10c, kSalu);
+    rec(0x110, kJump);
+    rec(cold_base, kSalu);
+    rec(cold_base + 4u, kSalu);
+    rec(cold_base + 8u, kJump);
+    rec(0x104, kSalu);
+    rec(0x108, kJump);
+    rec(0x100, kSalu);
+    rec(0x104, kSalu);
+    rec(0x108, kNext);
+    rec(0x10c, kSalu);
+    rec(0x110, kNext);
+    rec(0x114, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    const DetectedLoop* main_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == BackEdge{kCodeObject, 0x108, 0x100})
+        main_loop = &loop;
+    }
+    ASSERT_NE(main_loop, nullptr);
+    EXPECT_EQ(main_loop->stats.iteration_count, 2u);
+    EXPECT_EQ(main_loop->stats.total_duration, 28u);
+  }
+}
+
+// Many independent shared-header loop nests calling one shared 32-instruction
+// helper must not scan every finished nest on every helper visit (~6.27M
+// checks at 256 nests).
+TEST(DetectLoopsTest,
+     SharedHelperAcrossManyLoopNestsAvoidsQuadraticPendingExitScans) {
+  for (uint64_t loops : {64u, 128u, 256u}) {
+    SCOPED_TRACE(loops);
+    constexpr uint64_t kBody = 32;
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    insts.reserve(loops * (3u * (kBody + 2u) + 2u) + 1u);
+    auto add = [&](uint64_t co, uint64_t pc,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {pc, co};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    for (uint64_t q = 0; q < loops; ++q) {
+      const uint64_t h = 0x100u + q * 12u;
+      for (int iter = 0; iter < 3; ++iter) {
+        add(kCodeObject, h, kSalu);
+        for (uint64_t p = 0; p < kBody; ++p)
+          add(kCodeObject + 1u, 4u * p, kSalu);
+        add(kCodeObject, h + 4u, iter == 0 ? kJump : kNext);
+        if (iter > 0) add(kCodeObject, h + 8u, iter == 1 ? kJump : kNext);
+      }
+    }
+    add(kCodeObject, 0x100u + 12u * loops,
+        ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    EXPECT_EQ(info.loops.size(), static_cast<size_t>(2u * loops));
+    EXPECT_LE(detail::last_detect_loops_pending_exit_checks(),
+              4u * insts.size());
+  }
+}
+
 // Placing an outer exit guard past both closing branches (0x138 > 0x12c) and
 // reaching it on the final pass from a different conditional branch (0x124 ->
 // 0x138, or via cold trampoline 0x124 -> 0x130 -> 0x138) must retain the exit

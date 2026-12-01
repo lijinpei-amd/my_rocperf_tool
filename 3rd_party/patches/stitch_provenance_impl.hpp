@@ -236,7 +236,7 @@ struct StitchWavePatched {
     std::unordered_map<RunEndKey, RunEndCache, RunEndKeyHash> run_end_cache;
     struct Gfx12StopBounds {
       bool bounded = false;
-      bool stop_is_anchor = false;
+      bool require_min_tok = false;
       uint32_t min_tok = 0;
       uint32_t max_tok = 0;
       std::array<uint32_t, 8> max_cat{};
@@ -248,7 +248,7 @@ struct StitchWavePatched {
     std::vector<size_t> immed_next_stop;
     std::vector<size_t> immed_rank;
     std::vector<size_t> immed_idx_of_rank;
-    std::vector<size_t> gfx12_next_anchor_or_wnf;
+    std::vector<size_t> gfx12_next_cfg_stop;
     std::vector<uint32_t> gfx12_non_trap_prefix;
     std::vector<std::array<uint32_t, 8>> gfx12_cat_prefix;
     struct AmbiguousSpanKey {
@@ -1816,12 +1816,15 @@ struct StitchWavePatched {
                     gfx12_has_pc[i])
                   stop = i;
               }
-              gfx12_next_anchor_or_wnf.assign(n_inst, n_inst);
+              gfx12_next_cfg_stop.assign(n_inst, n_inst);
               size_t astop = n_inst;
               for (size_t i = n_inst; i-- > 0;) {
-                gfx12_next_anchor_or_wnf[i] = astop;
-                if (gfx12_has_pc[i] || wave.instructions.at(i).category ==
-                                           WaveInstCategory::WAVE_NOT_FINISHED)
+                gfx12_next_cfg_stop[i] = astop;
+                const auto cat = wave.instructions.at(i).category;
+                if (gfx12_has_pc[i] ||
+                    cat == WaveInstCategory::WAVE_NOT_FINISHED ||
+                    cat == WaveInstCategory::JUMP ||
+                    cat == WaveInstCategory::NEXT)
                   astop = i;
               }
             }
@@ -1871,7 +1874,7 @@ struct StitchWavePatched {
                     cur->addr.address == anchor_la->addr.address) {
                   bounds = Gfx12StopBounds{};
                   bounds.bounded = true;
-                  bounds.stop_is_anchor = true;
+                  bounds.require_min_tok = true;
                   gfx12_stop_bounds_cache[ck] = bounds;
                   break;
                 }
@@ -1884,8 +1887,19 @@ struct StitchWavePatched {
                   gfx12_stop_bounds_cache[ck] = bounds;
                   break;
                 }
-                if (cur->cat == InstCategory::BRANCH ||
-                    is_indirect_transfer_line(cur, 0) ||
+                if (cur->cat == InstCategory::BRANCH) {
+                  bounds = Gfx12StopBounds{};
+                  bounds.bounded = true;
+                  if (end_idx < wave.instructions.size()) {
+                    const auto end_cat = wave.instructions.at(end_idx).category;
+                    bounds.require_min_tok =
+                        (end_cat == WaveInstCategory::JUMP ||
+                         end_cat == WaveInstCategory::NEXT);
+                  }
+                  gfx12_stop_bounds_cache[ck] = bounds;
+                  break;
+                }
+                if (is_indirect_transfer_line(cur, 0) ||
                     is_direct_call_line(cur)) {
                   bounds = Gfx12StopBounds{};
                   gfx12_stop_bounds_cache[ck] = bounds;
@@ -2177,29 +2191,34 @@ struct StitchWavePatched {
                     la = std::move(after_wait);
                     continue;
                   } else {
-                    const size_t seg_end = gfx12_next_anchor_or_wnf[idx];
-                    const Gfx12StopBounds sb =
-                        get_gfx12_stop_bounds(la, seg_end);
+                    auto inst2cat = wave.instructions.at(idx).category;
+                    auto line2cat = la->cat;
                     bool pruned = false;
-                    if (sb.bounded) {
-                      const uint32_t rem_tok = gfx12_non_trap_prefix[seg_end] -
-                                               gfx12_non_trap_prefix[idx];
-                      if (rem_tok > sb.max_tok ||
-                          (sb.stop_is_anchor && rem_tok < sb.min_tok)) {
-                        pruned = true;
-                      } else {
-                        for (size_t c = 0; c < 8; ++c) {
-                          if (gfx12_cat_prefix[seg_end][c] -
-                                  gfx12_cat_prefix[idx][c] >
-                              sb.max_cat[c]) {
-                            pruned = true;
-                            break;
+                    if (line2cat != InstCategory::BRANCH &&
+                        !is_indirect_transfer_line(la, 0) &&
+                        !is_direct_call_line(la)) {
+                      const size_t seg_end = gfx12_next_cfg_stop[idx];
+                      const Gfx12StopBounds sb =
+                          get_gfx12_stop_bounds(la, seg_end);
+                      if (sb.bounded) {
+                        const uint32_t rem_tok =
+                            gfx12_non_trap_prefix[seg_end] -
+                            gfx12_non_trap_prefix[idx];
+                        if (rem_tok > sb.max_tok ||
+                            (sb.require_min_tok && rem_tok < sb.min_tok)) {
+                          pruned = true;
+                        } else {
+                          for (size_t c = 0; c < 8; ++c) {
+                            if (gfx12_cat_prefix[seg_end][c] -
+                                    gfx12_cat_prefix[idx][c] >
+                                sb.max_cat[c]) {
+                              pruned = true;
+                              break;
+                            }
                           }
                         }
                       }
                     }
-                    auto inst2cat = wave.instructions.at(idx).category;
-                    auto line2cat = la->cat;
                     if (pruned || !lookahead_inst_matches(inst2cat, la)) {
                       it->second = 1;
                       result = false;
