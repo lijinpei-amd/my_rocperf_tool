@@ -5445,5 +5445,115 @@ TEST_F(LoadIssueStallTest,
   }
 }
 
+// Alternating gfx12 s_barrier_wait 0 and v_nop pairs followed by a direct
+// call (s_call_b64, with filled, unfilled {0, 0}, or absent target PC anchor)
+// or an indirect jump (s_setpc_b64, with or without unreachable trailing
+// instructions after the jump) must keep lookahead work linear (O(N)) rather
+// than dropping bounds and exploring O(N^2) steps (~1.31M at 1024 pairs).
+TEST_F(LoadIssueStallTest,
+       Gfx12AlternatingWaitValuWithTransferLookaheadStaysLinear) {
+  enum class Mode {
+    kNone,
+    kCallAnchored,
+    kIndirectAnchored,
+    kCallUnfilledAnchor,
+    kCallNoAnchor,
+    kIndirectDeadTrailing,
+  };
+  for (int n : {1, 2, 128, 512, 1024}) {
+    for (Mode mode : {Mode::kNone, Mode::kCallAnchored, Mode::kIndirectAnchored,
+                      Mode::kCallUnfilledAnchor, Mode::kCallNoAnchor,
+                      Mode::kIndirectDeadTrailing}) {
+      SCOPED_TRACE("n=" + std::to_string(n) +
+                   "_mode=" + std::to_string(static_cast<int>(mode)));
+      auto svc = std::make_shared<InlineCodeSvc>();
+      Stitcher stitcher(svc, noop_stitch_cb, nullptr);
+      stitcher.setgfxip(12);
+      WaveDataInternal w(0, 0, 0, 0, {0, 1}, true);
+      w.bIsComplete = true;
+      int t = 3;
+      std::vector<uint64_t> expected_pcs;
+      for (int i = 0; i < n; ++i) {
+        expected_pcs.push_back(4u * svc->code.size());
+        svc->code.emplace_back("s_barrier_wait 0");
+        w.instructions.emplace_back(t, WaveInstCategory::IMMED, 1, 0);
+        expected_pcs.push_back(4u * svc->code.size());
+        svc->code.emplace_back("v_nop");
+        w.instructions.emplace_back(t + 2, WaveInstCategory::VALU, 1, 0);
+        t += 5;
+      }
+      if (mode != Mode::kNone) {
+        const bool is_call =
+            (mode == Mode::kCallAnchored || mode == Mode::kCallUnfilledAnchor ||
+             mode == Mode::kCallNoAnchor);
+        expected_pcs.push_back(4u * svc->code.size());
+        svc->code.emplace_back(is_call ? "s_call_b64 s[0:1], 0"
+                                       : "s_setpc_b64 s[0:1]");
+        w.instructions.emplace_back(t, WaveInstCategory::SALU, 1, 0);
+        t += 4;
+        if (mode == Mode::kIndirectDeadTrailing) {
+          for (int k = 0; k < 128; ++k) svc->code.emplace_back("v_nop");
+        }
+        const uint64_t target_pc = 4u * svc->code.size();
+        if (mode == Mode::kCallAnchored || mode == Mode::kIndirectAnchored ||
+            mode == Mode::kIndirectDeadTrailing) {
+          w.pc_infos.emplace_back(w.instructions.size(),
+                                  pcinfo_t{target_pc, 1});
+        } else if (mode == Mode::kCallUnfilledAnchor) {
+          w.pc_infos.emplace_back(w.instructions.size(), pcinfo_t{0, 0});
+        }
+      }
+      expected_pcs.push_back(4u * svc->code.size());
+      svc->code.emplace_back("s_endpgm");
+      w.instructions.emplace_back(t, WaveInstCategory::MSG, 4, 0);
+      w.end_time = t + 4;
+      const auto raw = w.instructions;
+      stitcher.stitch(w);
+      ASSERT_EQ(w.instructions.size(), raw.size());
+      for (size_t i = 0; i < w.instructions.size(); ++i) {
+        EXPECT_EQ(w.instructions[i].pc.code_object_id, 1u);
+        EXPECT_EQ(w.instructions[i].pc.address, expected_pcs[i]);
+        EXPECT_EQ(w.instructions[i].time, raw[i].time);
+        EXPECT_EQ(w.instructions[i].duration, raw[i].duration);
+        EXPECT_EQ(w.instructions[i].category, raw[i].category);
+        EXPECT_EQ(w.instructions[i].stall, raw[i].stall);
+      }
+      ASSERT_LE(my_rocperf_tool_last_stitch_wait_lookahead_steps(),
+                static_cast<uint64_t>(16u * w.instructions.size()));
+    }
+  }
+
+  // Soundness control: an explicit PC anchor (0x0c) that can itself reach a
+  // backward direct call (0x10: s_call_b64 -2 -> 0x0c) must not prematurely
+  // prune lookahead on the first visit to 0x0c before the call.
+  {
+    auto svc = std::make_shared<InlineCodeSvc>();
+    svc->code = {"s_barrier_wait 0",      "s_barrier_wait 1", "v_nop", "v_nop",
+                 "s_call_b64 s[0:1], -2", "s_endpgm"};
+    Stitcher stitcher(svc, noop_stitch_cb, nullptr);
+    stitcher.setgfxip(12);
+    WaveDataInternal w(0, 0, 0, 0, {0, 1}, true);
+    w.bIsComplete = true;
+    w.instructions.emplace_back(4, WaveInstCategory::IMMED, 1, 0);
+    w.instructions.emplace_back(8, WaveInstCategory::VALU, 1, 0);
+    w.instructions.emplace_back(12, WaveInstCategory::VALU, 1, 0);
+    w.instructions.emplace_back(16, WaveInstCategory::SALU, 1, 0);
+    w.pc_infos.emplace_back(w.instructions.size(), pcinfo_t{0x0cu, 1});
+    w.instructions.emplace_back(20, WaveInstCategory::VALU, 1, 0);
+    w.instructions.emplace_back(24, WaveInstCategory::SALU, 1, 0);
+    w.pc_infos.emplace_back(w.instructions.size(), pcinfo_t{0x14u, 1});
+    w.instructions.emplace_back(28, WaveInstCategory::MSG, 4, 0);
+    w.end_time = 32;
+    stitcher.stitch(w);
+    const std::vector<uint64_t> expected = {0x00, 0x04, 0x08, 0x0c,
+                                            0x10, 0x0c, 0x10, 0x14};
+    ASSERT_EQ(w.instructions.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(w.instructions[i].pc.code_object_id, 1u);
+      EXPECT_EQ(w.instructions[i].pc.address, expected[i]);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace my_rocperf_tool

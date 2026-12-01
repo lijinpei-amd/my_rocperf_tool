@@ -3576,6 +3576,254 @@ TEST(DetectLoopsTest,
   }
 }
 
+// Repeated callee loop invocations must count 2*N passes (or 2*N-1 when
+// capture starts after the first back-edge) regardless of whether the callee
+// and its return block live in another code object, below the loop header
+// (0x88 < 0x100), or above the latch (0x10c > 0x108), and regardless of
+// whether the first invocation was captured from its prelude, test, latch, or
+// header. Mid-body helper returns and cold detours must remain unsplit.
+TEST(DetectLoopsTest,
+     CalleeLoopInvocationsAcrossReturnLayoutsAndPartialStarts) {
+  constexpr uint64_t kCalleeCo = kCodeObject + 1u;
+
+  for (unsigned calls : {1u, 2u, 3u, 4u}) {
+    for (unsigned layout : {0u, 1u, 2u}) {
+      // layout 0: cross-object callee with return at 0x10c
+      // layout 1: same-object callee with return below header at 0x88
+      // layout 2: same-object callee with return above latch at 0x10c
+      for (unsigned cut : {0u, 1u, 2u, 3u}) {
+        if (calls == 1u && cut == 3u) continue;
+        SCOPED_TRACE("calls=" + std::to_string(calls) + "_layout=" +
+                     std::to_string(layout) + "_cut=" + std::to_string(cut));
+        const uint64_t co = (layout == 0u) ? kCalleeCo : kCodeObject;
+        const uint64_t ret_pc = (layout == 1u) ? 0x88u : 0x10cu;
+        std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+        auto rec = [&](uint64_t addr,
+                       rocprofiler_thread_trace_decoder_inst_category_t cat,
+                       uint64_t obj = kCodeObject) {
+          auto& inst = insts.emplace_back();
+          inst.pc = {addr, obj};
+          inst.category = cat;
+          inst.duration = kDuration;
+          inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+        };
+        for (unsigned k = 0; k < calls; ++k) {
+          const bool partial = (k == 0u && cut > 0u);
+          if (!partial) {
+            rec(8u * k, kSalu, kCodeObject);
+            rec(8u * k + 4u, kSalu, kCodeObject);
+            rec(0x80u, kSalu, co);
+            rec(0x84u, kJump, co);
+          }
+          if (!partial || cut < 2u) rec(0x104u, kNext, co);
+          if (!partial || cut < 3u) rec(0x108u, kJump, co);
+          rec(0x100u, kSalu, co);
+          rec(0x104u, kJump, co);
+          rec(ret_pc, kSalu, co);
+        }
+        rec(8u * calls, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED,
+            kCodeObject);
+
+        rocprofiler_thread_trace_decoder_wave_t wave{};
+        wave.instructions_array = insts.data();
+        wave.instructions_size = insts.size();
+
+        auto info = detect_loops(wave, /*wave_complete=*/cut == 0u);
+        const DetectedLoop* main_loop = nullptr;
+        for (const auto& loop : info.loops) {
+          if (loop.back_edge == BackEdge{co, 0x108u, 0x100u}) main_loop = &loop;
+        }
+        ASSERT_NE(main_loop, nullptr);
+        const uint64_t expected_passes = 2u * calls - (cut == 3u ? 1u : 0u);
+        const uint64_t skipped_in_loop = (cut > 1u) ? (cut - 1u) : 0u;
+        const uint64_t expected_dur = 16u * calls - 4u * skipped_in_loop;
+        EXPECT_EQ(main_loop->stats.iteration_count, expected_passes);
+        EXPECT_EQ(main_loop->stats.total_duration, expected_dur);
+      }
+    }
+  }
+
+  // Dual-end cutoff: partial start (cut 1..3) AND wave cut off mid-loop during
+  // the 3rd invocation (no terminal exit edge) must still recover (0x84 ->
+  // 0x104) and preserve all invocations, while a partial-start loop calling a
+  // mid-body helper (0x204 -> 0x50..0x54 -> 0x208) must NOT split its passes.
+  for (unsigned cut : {1u, 2u, 3u}) {
+    SCOPED_TRACE("dual_cut=" + std::to_string(cut));
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    for (unsigned k = 0; k < 3u; ++k) {
+      const bool partial = (k == 0u);
+      if (!partial) {
+        rec(8u * k, kSalu);
+        rec(8u * k + 4u, kSalu);
+        rec(0x80u, kSalu);
+        rec(0x84u, kJump);
+      }
+      if (!partial || cut < 2u) rec(0x104u, kNext);
+      if (!partial || cut < 3u) rec(0x108u, kJump);
+      rec(0x100u, kSalu);
+      if (k < 2u) {
+        rec(0x104u, kJump);
+        rec(0x88u, kSalu);
+      }
+    }
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+    auto info = detect_loops(wave, /*wave_complete=*/false);
+    const DetectedLoop* main_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == BackEdge{kCodeObject, 0x108u, 0x100u})
+        main_loop = &loop;
+    }
+    ASSERT_NE(main_loop, nullptr);
+    EXPECT_EQ(main_loop->stats.iteration_count, cut == 3u ? 5u : 6u);
+  }
+
+  for (bool cut_end : {false, true}) {
+    SCOPED_TRACE(cut_end ? "helper_dual_cut" : "helper_start_cut");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+      rec(0x200u, kValu);
+      rec(0x204u, kSalu);
+      rec(0x50u, kSalu);
+      rec(0x54u, kJump);
+      rec(0x208u, kSalu);
+      if (!(cut_end && pass == 1)) rec(0x20cu, pass == 0 ? kJump : kNext);
+    }
+    if (!cut_end) rec(0x300u, kSalu);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+    auto info = detect_loops(wave, /*wave_complete=*/false);
+    ASSERT_EQ(info.loops.size(), 1u);
+    EXPECT_EQ(info.loops[0].back_edge, (BackEdge{kCodeObject, 0x20cu, 0x200u}));
+    EXPECT_EQ(info.loops[0].stats.iteration_count, 2u);
+  }
+
+  // Rotated same-object low-return callee that also calls a helper from 0x100
+  // returning to 0x104 must NOT split on the helper return (0x54 -> 0x104)
+  // while still splitting on repeated callee invocations (0x84 -> 0x104),
+  // both with full capture and with partial-start capture.
+  for (bool partial_start : {false, true}) {
+    SCOPED_TRACE(partial_start ? "rotated_helper_partial"
+                               : "rotated_helper_full");
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, kCodeObject};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    for (unsigned k = 0; k < 2u; ++k) {
+      if (!(partial_start && k == 0u)) {
+        rec(8u * k, kSalu);
+        rec(8u * k + 4u, kSalu);
+        rec(0x80u, kSalu);
+        rec(0x84u, kJump);
+      }
+      rec(0x104u, kNext);
+      rec(0x108u, kJump);
+      rec(0x100u, kSalu);
+      rec(0x50u, kSalu);
+      rec(0x54u, kJump);
+      rec(0x104u, kJump);
+      rec(0x88u, kSalu);
+    }
+    rec(0x10u, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+    auto info = detect_loops(wave, /*wave_complete=*/!partial_start);
+    const DetectedLoop* main_loop = nullptr;
+    for (const auto& loop : info.loops) {
+      if (loop.back_edge == BackEdge{kCodeObject, 0x108u, 0x100u})
+        main_loop = &loop;
+    }
+    ASSERT_NE(main_loop, nullptr);
+    EXPECT_EQ(main_loop->stats.iteration_count, 4u);
+    EXPECT_EQ(main_loop->stats.total_duration, 32u);
+  }
+
+  // Partial-start capture with >64 distinct temporary cross-object helper
+  // excursions before the first complete invocation boundary must NOT drop
+  // the matching terminal-exit entry observation (6 passes across 3 calls for
+  // 0, 1, 64, and 128 distinct helpers, matching the full-start control).
+  for (bool partial_start : {false, true}) {
+    for (unsigned helpers : {0u, 1u, 64u, 128u}) {
+      SCOPED_TRACE((partial_start ? std::string("cap_partial_")
+                                  : std::string("cap_full_")) +
+                   std::to_string(helpers));
+      std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+      auto rec = [&](uint64_t addr,
+                     rocprofiler_thread_trace_decoder_inst_category_t cat,
+                     uint64_t co = kCodeObject) {
+        auto& inst = insts.emplace_back();
+        inst.pc = {addr, co};
+        inst.category = cat;
+        inst.duration = kDuration;
+        inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+      };
+      constexpr uint64_t kHelperCo = kCodeObject + 2u;
+      for (unsigned k = 0; k < 3u; ++k) {
+        if (!(partial_start && k == 0u)) {
+          rec(8u * k, kSalu);
+          rec(8u * k + 4u, kSalu);
+          rec(0x80u, kSalu);
+          rec(0x84u, kJump);
+        }
+        rec(0x104u, kNext);
+        rec(0x108u, kJump);
+        rec(0x100u, kSalu);
+        if (k == 0u) {
+          for (unsigned h = 0; h < helpers; ++h) {
+            rec(0x100u, kSalu);
+            rec(8u * h, kSalu, kHelperCo);
+            rec(8u * h + 4u, kJump, kHelperCo);
+            rec(0x102u, kSalu);
+          }
+        }
+        rec(0x104u, kJump);
+        rec(0x88u, kSalu);
+      }
+      rec(0x18u, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+      rocprofiler_thread_trace_decoder_wave_t wave{};
+      wave.instructions_array = insts.data();
+      wave.instructions_size = insts.size();
+      auto info = detect_loops(wave, /*wave_complete=*/!partial_start);
+      const DetectedLoop* main_loop = nullptr;
+      for (const auto& loop : info.loops) {
+        if (loop.back_edge == BackEdge{kCodeObject, 0x108u, 0x100u})
+          main_loop = &loop;
+      }
+      ASSERT_NE(main_loop, nullptr);
+      EXPECT_EQ(main_loop->stats.iteration_count, 6u);
+      EXPECT_EQ(main_loop->stats.total_inst_count, 12u + 2u * helpers);
+      EXPECT_EQ(main_loop->stats.total_duration, (12u + 2u * helpers) * 4u);
+    }
+  }
+}
+
 // Many independent shared-header loop nests calling one shared 32-instruction
 // helper must not scan every finished nest on every helper visit (~6.27M
 // checks at 256 nests).
