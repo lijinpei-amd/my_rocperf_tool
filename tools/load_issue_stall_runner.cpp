@@ -141,6 +141,7 @@ struct trace_decoder_context {
     std::vector<rocprofiler_thread_trace_decoder_pc_t> pcs;
     int64_t total_cycles = 0;
     uint64_t occurrences = 0;
+    bool clamped_i32 = false;
   };
   std::vector<EstimatedWaitSplit> pending_wave_estimated_splits;
   std::vector<EstimatedWaitSplit> estimated_wait_splits;
@@ -222,11 +223,16 @@ void on_stitch_estimated_wait_split(
     const rocprofiler_thread_trace_decoder_pc_t* pcs, size_t pc_count,
     int64_t total_cycles, void* userdata) {
   auto& ctx = *reinterpret_cast<trace_decoder_context*>(userdata);
-  if (!pcs || pc_count < 2 || total_cycles <= 0) return;
+  constexpr int64_t kMaxI32Dur = std::numeric_limits<int32_t>::max();
+  if (!pcs || pc_count == 0 || total_cycles <= 0) return;
+  const bool clamped = ((total_cycles + static_cast<int64_t>(pc_count) - 1) /
+                        static_cast<int64_t>(pc_count)) > kMaxI32Dur;
+  if (pc_count < 2 && !clamped) return;
   trace_decoder_context::EstimatedWaitSplit split;
   split.pcs.assign(pcs, pcs + pc_count);
   split.total_cycles = total_cycles;
   split.occurrences = 1;
+  split.clamped_i32 = clamped;
   ctx.pending_wave_estimated_splits.push_back(std::move(split));
 }
 
@@ -431,6 +437,7 @@ rocprofiler_thread_trace_decoder_status_t att_decoder_trace_callback(
           auto& existing = ctx.estimated_wait_splits[it->second];
           existing.total_cycles += split.total_cycles;
           existing.occurrences += split.occurrences;
+          existing.clamped_i32 = existing.clamped_i32 || split.clamped_i32;
         } else {
           ctx.estimated_wait_splits.push_back(std::move(split));
         }
@@ -756,19 +763,31 @@ bool run_trace(ReportChunk& out, TraceSummary& summary,
     if (split.pcs.size() > kMaxListedPcs) {
       writef(pc_list, ", ... (+{} more)", split.pcs.size() - kMaxListedPcs);
     }
-    if (split.occurrences == 1) {
+    const char* clamp_note =
+        split.clamped_i32
+            ? "; per-record duration clamped to int32_t max (2147483647) with "
+              "excess cycles accounted as idle"
+            : "";
+    if (split.pcs.size() == 1) {
+      writef(summary.diagnostics,
+             "WARNING: {}: reconstructed omitted s_barrier_wait duration of "
+             "{} cycles across {} occurrence(s) ({}){}\n",
+             att_path.path, split.total_cycles, split.occurrences, pc_list,
+             clamp_note);
+    } else if (split.occurrences == 1) {
       writef(summary.diagnostics,
              "WARNING: {}: estimated per-PC durations for {} consecutive "
              "omitted s_barrier_wait instructions sharing a {}-cycle gap "
-             "({})\n",
-             att_path.path, split.pcs.size(), split.total_cycles, pc_list);
+             "({}){}\n",
+             att_path.path, split.pcs.size(), split.total_cycles, pc_list,
+             clamp_note);
     } else {
       writef(summary.diagnostics,
              "WARNING: {}: estimated per-PC durations for {} consecutive "
              "omitted s_barrier_wait instructions sharing {} cycles across "
-             "{} occurrence(s) ({})\n",
+             "{} occurrence(s) ({}){}\n",
              att_path.path, split.pcs.size(), split.total_cycles,
-             split.occurrences, pc_list);
+             split.occurrences, pc_list, clamp_note);
     }
   }
   for (const auto& group : decoder_ctx.ambiguous_wait_groups) {

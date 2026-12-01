@@ -20,7 +20,7 @@ CMake minimum 3.28, Ninja generator, C++17, compiled with `-fPIC -fno-rtti`.
 ### Dependencies
 
 - **rocprofiler-sdk** — AMD ROCm profiler SDK (point `CMAKE_PREFIX_PATH` at the ROCm install)
-- **LLVM** 22 or newer (CONFIG mode; configure checks it; tested with LLVM 22.1.8; LLVM 21.1.8 was checked only for `reportFatalInternalError` and `EF_AMDGPU_MACH_AMDGCN_GFX1250` declarations, not a full build) — MC disassembler infrastructure; the tests also need its `llvm-mc` and `llvm-objcopy` (from `LLVM_TOOLS_BINARY_DIR`), which build the test code objects
+- **LLVM** 22.x (CONFIG mode; configure rejects `< 22` and `>= 23`, since LLVM 23 changed `MCContext`'s constructor API; tested with LLVM 22.1.8; LLVM 21.1.8 was checked only for `reportFatalInternalError` and `EF_AMDGPU_MACH_AMDGCN_GFX1250` declarations, not a full build) — MC disassembler infrastructure; the tests also need its `llvm-mc` and `llvm-objcopy` (from `LLVM_TOOLS_BINARY_DIR`), which build the test code objects
 - **rocprof-trace-decoder** — git submodule at `3rd_party/rocm-systems` (built from `projects/rocprof-trace-decoder/source`)
 - **abseil-cpp**, **fmt** — git submodules under `3rd_party/`
 - **googletest** — git submodule at `3rd_party/googletest` (gtest only, no gmock), for `tests/`

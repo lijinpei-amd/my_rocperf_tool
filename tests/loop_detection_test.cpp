@@ -3316,6 +3316,172 @@ TEST(DetectLoopsTest, UnrelatedHeaderExitsDoNotTriggerQuadraticPairScan) {
   }
 }
 
+// A multi-target register branch (s_cbranch_join at 0x10c) jumping to 0x100
+// once and later jumping to 0x104 must not treat the second taken JUMP as a
+// fallthrough of 0x10c -> 0x100 (must report 2 passes / 68 cycles for
+// 0x10c -> 0x100, 4 passes / 56 cycles for 0x108 -> 0x100, and 5 passes /
+// 52 cycles for 0x10c -> 0x104).
+TEST(DetectLoopsTest, MultiTargetRegisterBranchJumpDoesNotCountAsFallthrough) {
+  constexpr BackEdge kInner{kCodeObject, 0x108, 0x100};
+  constexpr BackEdge kOuter{kCodeObject, 0x10c, 0x100};
+  constexpr BackEdge kJoinInner{kCodeObject, 0x10c, 0x104};
+
+  std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+  auto rec = [&](uint64_t addr,
+                 rocprofiler_thread_trace_decoder_inst_category_t cat) {
+    auto& inst = insts.emplace_back();
+    inst.pc = {addr, kCodeObject};
+    inst.category = cat;
+    inst.duration = kDuration;
+    inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+  };
+  // Pass 1: 100, 104, 108 J -> 100
+  rec(0x100, kSalu);
+  rec(0x104, kSalu);
+  rec(0x108, kJump);
+  // Pass 2: 100, 104, 108 N, 10c J -> 100
+  rec(0x100, kSalu);
+  rec(0x104, kSalu);
+  rec(0x108, kNext);
+  rec(0x10c, kJump);
+  // Pass 3: 100, 104, 108 J -> 100
+  rec(0x100, kSalu);
+  rec(0x104, kSalu);
+  rec(0x108, kJump);
+  // Pass 4: 100, 104, 108 N, 10c J -> 104, 104, 108 N, 10c N, 110 I
+  rec(0x100, kSalu);
+  rec(0x104, kSalu);
+  rec(0x108, kNext);
+  rec(0x10c, kJump);
+  rec(0x104, kSalu);
+  rec(0x108, kNext);
+  rec(0x10c, kNext);
+  rec(0x110, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+  rocprofiler_thread_trace_decoder_wave_t wave{};
+  wave.instructions_array = insts.data();
+  wave.instructions_size = insts.size();
+
+  auto info = detect_loops(wave, /*wave_complete=*/true);
+  const DetectedLoop* inner = nullptr;
+  const DetectedLoop* outer = nullptr;
+  const DetectedLoop* join_inner = nullptr;
+  for (const auto& loop : info.loops) {
+    if (loop.back_edge == kInner) inner = &loop;
+    if (loop.back_edge == kOuter) outer = &loop;
+    if (loop.back_edge == kJoinInner) join_inner = &loop;
+  }
+  ASSERT_NE(inner, nullptr);
+  ASSERT_NE(outer, nullptr);
+  ASSERT_NE(join_inner, nullptr);
+  EXPECT_EQ(inner->stats.iteration_count, 4u);
+  EXPECT_EQ(inner->stats.total_duration, 56u);
+  EXPECT_EQ(outer->stats.iteration_count, 2u);
+  EXPECT_EQ(outer->stats.total_duration, 68u);
+  EXPECT_EQ(join_inner->stats.iteration_count, 5u);
+  EXPECT_EQ(join_inner->stats.total_duration, 52u);
+}
+
+// Repeated calls to a callee that branches directly into a loop's test
+// instruction (0x104, one instruction past header 0x100) must flush the
+// previous call's completed pass and report 2 * N iterations / 20 * N cycles.
+TEST(DetectLoopsTest,
+     RepeatedCallsEnteringCalleeAtLoopTestCountSeparateInvocations) {
+  constexpr uint64_t kCalleeCo = kCodeObject + 1u;
+  constexpr BackEdge kCalleeLoop{kCalleeCo, 0x108, 0x100};
+
+  for (unsigned calls : {1u, 2u, 3u, 4u}) {
+    SCOPED_TRACE(calls);
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat,
+                   uint64_t co = kCodeObject) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, co};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    for (unsigned c = 0; c < calls; ++c) {
+      rec(0x10 + c * 4u, kSalu, kCodeObject);
+      rec(0x80, kJump, kCalleeCo);
+      rec(0x104, kSalu, kCalleeCo);
+      rec(0x108, kJump, kCalleeCo);
+      rec(0x100, kSalu, kCalleeCo);
+      rec(0x104, kSalu, kCalleeCo);
+      rec(0x108, kNext, kCalleeCo);
+      rec(0x10c, kSalu, kCalleeCo);
+    }
+    rec(0x40, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED, kCodeObject);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    ASSERT_EQ(info.loops.size(), 1u);
+    EXPECT_EQ(info.loops[0].back_edge, kCalleeLoop);
+    EXPECT_EQ(info.loops[0].stats.iteration_count, 2u * calls);
+    EXPECT_EQ(info.loops[0].stats.total_duration, 20u * calls);
+  }
+
+  // Positive control: a closing-branch fall-through into a cross-object helper
+  // that returns mid-body (0x104, while loop entered at header 0x100) must
+  // remain in the same iteration (2 passes / 8 records / 32 cycles).
+  {
+    std::vector<rocprofiler_thread_trace_decoder_inst_t> insts;
+    auto rec = [&](uint64_t addr,
+                   rocprofiler_thread_trace_decoder_inst_category_t cat,
+                   uint64_t co = kCodeObject) {
+      auto& inst = insts.emplace_back();
+      inst.pc = {addr, co};
+      inst.category = cat;
+      inst.duration = kDuration;
+      inst.time = static_cast<int64_t>(insts.size()) * kDuration;
+    };
+    rec(0x100, kSalu);
+    rec(0x104, kSalu);
+    rec(0x108, kNext);
+    rec(0x10c, kSalu);
+    rec(0x0, kSalu, kCalleeCo);
+    rec(0x4, kSalu, kCalleeCo);
+    rec(0x104, kSalu);
+    rec(0x108, kJump);
+    rec(0x100, kSalu);
+    rec(0x104, kSalu);
+    rec(0x108, kNext);
+    rec(0x110, ROCPROFILER_THREAD_TRACE_DECODER_INST_IMMED);
+
+    rocprofiler_thread_trace_decoder_wave_t wave{};
+    wave.instructions_array = insts.data();
+    wave.instructions_size = insts.size();
+
+    auto info = detect_loops(wave, /*wave_complete=*/true);
+    ASSERT_EQ(info.loops.size(), 1u);
+    EXPECT_EQ(info.loops[0].stats.iteration_count, 2u);
+    EXPECT_EQ(info.loops[0].stats.total_inst_count, 8u);
+    EXPECT_EQ(info.loops[0].stats.total_duration, 32u);
+  }
+
+  // Compile-time ABI/API compatibility control: legacy compute_idle preserves
+  // its uint32_t signature while compute_idle_cycles returns full uint64_t.
+  {
+    using LegacyIdleFn =
+        uint32_t (*)(const rocprofiler_thread_trace_decoder_inst_t&, int64_t&);
+    using WideIdleFn =
+        uint64_t (*)(const rocprofiler_thread_trace_decoder_inst_t&, int64_t&);
+    LegacyIdleFn legacy_fn = &compute_idle;
+    WideIdleFn wide_fn = &compute_idle_cycles;
+    rocprofiler_thread_trace_decoder_inst_t inst{};
+    inst.time = 8589934592LL;
+    inst.duration = 4;
+    int64_t last_wide = 0;
+    EXPECT_EQ(wide_fn(inst, last_wide), 8589934592ULL);
+    int64_t last_legacy = 8589934580LL;
+    EXPECT_EQ(legacy_fn(inst, last_legacy), 12u);
+  }
+}
+
 // Placing an outer exit guard past both closing branches (0x138 > 0x12c) and
 // reaching it on the final pass from a different conditional branch (0x124 ->
 // 0x138, or via cold trampoline 0x124 -> 0x130 -> 0x138) must retain the exit

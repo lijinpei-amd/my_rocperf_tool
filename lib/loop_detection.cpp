@@ -1028,8 +1028,9 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
                       record_exits_into(header, prev_edge, edge);
                   }
                   pending_exits.erase(p_it);
-                } else if (!jump_unknown_target && !prev_exited.empty() &&
-                           edge_not_seen) {
+                } else if (inst.category ==
+                               ROCPROFILER_THREAD_TRACE_DECODER_INST_NEXT &&
+                           !prev_exited.empty() && edge_not_seen) {
                   bool contradicts = false;
                   for (const auto& prev_edge : prev_exited) {
                     if (exits_into.count({edge, prev_edge}) != 0) {
@@ -1077,7 +1078,8 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
           if (taken && *taken == edge) {
             pass_states.erase(header);
             pending_exits.erase(header);
-          } else if (!jump_unknown_target) {
+          } else if (inst.category ==
+                     ROCPROFILER_THREAD_TRACE_DECODER_INST_NEXT) {
             non_taken_counts[edge]++;
             if (std::find(exited.begin(), exited.end(), edge) == exited.end())
               exited.push_back(edge);
@@ -1362,10 +1364,15 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
   // re-entered inner loops flush each invocation's final pass upon header
   // re-entry without overcounting temporary excursions (from either mid-body
   // or a closing-branch fall-through) that return to mid-body.
+  using PassPcKey = std::pair<uint64_t, uint64_t>;
   struct ActivePass {
     LoopStats stats;
     bool prev_in_body = false;
     bool prev_at_closing_branch = false;
+    bool exited_at_closing_branch = false;
+    bool saw_preheader_prelude = false;
+    std::optional<uint64_t> first_entry_addr;
+    std::optional<PassPcKey> first_entry_prev_pc;
   };
   llvm::DenseMap<BackEdge, ActivePass> active_iters;
   for (const auto& [edge, _] : loop_map) active_iters[edge] = ActivePass{};
@@ -1380,6 +1387,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
   int64_t last_time = wave.begin_time;
   std::optional<BackEdge> prev_taken_back_edge;
   std::optional<rocprofiler_thread_trace_decoder_pc_t> last_jump_pc;
+  std::optional<PassPcKey> prev_attr_pc;
   bool in_null_gap = false;
 
   for (size_t i = 0; i < wave.instructions_size; i++) {
@@ -1393,11 +1401,12 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
         if (active.prev_at_closing_branch) active.prev_in_body = false;
       }
       prev_taken_back_edge.reset();
+      prev_attr_pc.reset();
       in_null_gap = true;
       continue;
     }
 
-    uint32_t idle = compute_idle(inst, last_time);
+    uint64_t idle = compute_idle_cycles(inst, last_time);
     if (in_null_gap) {
       // If a {0, 0} record (such as a CWSR CONTEXT trap) separates a
       // discovered back-edge's taken JUMP from its header, preserve that
@@ -1418,26 +1427,52 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       if (!edge.contains(inst.pc)) {
         // Defer flushing until execution shows where it resumes: returning to
         // the loop header closes the pending pass, while returning mid-body
-        // (even after a closing-branch fall-through) keeps the pass intact.
+        // (even after a closing-branch fall-through or cross-object helper
+        // call) keeps the pass intact unless execution re-enters a non-header
+        // loop entry PC via its observed prelude or initial entry predecessor.
+        if (active.prev_at_closing_branch)
+          active.exited_at_closing_branch = true;
+        if (active.exited_at_closing_branch &&
+            inst.pc.code_object_id == edge.code_object_id &&
+            inst.pc.address < edge.target_addr) {
+          active.saw_preheader_prelude = true;
+        }
         active.prev_in_body = false;
         active.prev_at_closing_branch = false;
         continue;
       }
 
-      // Re-entering the loop header from outside (or from an enclosing
-      // shared-header outer back-edge) closes the pending pass before counting
-      // the new header execution. Suppress this flush when the jump came from
-      // an inner loop's back-edge laid out after this loop's closing branch.
+      if (!active.first_entry_addr) {
+        active.first_entry_addr = inst.pc.address;
+        active.first_entry_prev_pc = prev_attr_pc;
+      }
+
+      // Re-entering the loop header (or a callee's non-header entry PC via its
+      // prelude / initial entry predecessor after a closing-branch exit) from
+      // outside, or re-entering from an enclosing shared-header outer
+      // back-edge, closes the pending pass before counting the new invocation.
+      // Suppress this flush when the jump came from an inner loop's back-edge
+      // laid out after this loop's closing branch.
       const bool from_inner_back_edge =
           prev_taken_back_edge && is_exits_into(*prev_taken_back_edge, edge);
       const bool from_outer_back_edge =
           prev_taken_back_edge && is_exits_into(edge, *prev_taken_back_edge);
-      if (inst.pc.address == edge.target_addr &&
-          active.stats.total_inst_count > 0 &&
-          ((!active.prev_in_body && !from_inner_back_edge) ||
-           from_outer_back_edge)) {
+      const bool reentered_nonheader_entry =
+          active.exited_at_closing_branch &&
+          inst.pc.address == *active.first_entry_addr &&
+          (active.saw_preheader_prelude ||
+           (active.first_entry_prev_pc && prev_attr_pc &&
+            *prev_attr_pc == *active.first_entry_prev_pc));
+      const bool new_invocation_entry =
+          !active.prev_in_body && !from_inner_back_edge &&
+          (inst.pc.address == edge.target_addr || reentered_nonheader_entry);
+      if (active.stats.total_inst_count > 0 &&
+          (new_invocation_entry ||
+           (inst.pc.address == edge.target_addr && from_outer_back_edge))) {
         flush(edge, active);
       }
+      active.exited_at_closing_branch = false;
+      active.saw_preheader_prelude = false;
 
       active.stats.total_inst_count++;
       active.stats.total_duration += duration_cycles(inst);
@@ -1454,6 +1489,7 @@ WaveLoopInfo detect_loops(const rocprofiler_thread_trace_decoder_wave_t& wave,
       }
     }
     prev_taken_back_edge = taken_back_edge;
+    prev_attr_pc = PassPcKey{inst.pc.code_object_id, inst.pc.address};
     if (inst.category == ROCPROFILER_THREAD_TRACE_DECODER_INST_JUMP)
       last_jump_pc = inst.pc;
     else

@@ -83,7 +83,7 @@ void LoopProfile::add_passes(const wave_t& wave, uint64_t wave_index,
     if (is_null_pc(inst)) continue;
     // Idle runs from the end of the previous record, in the body or not, as
     // detect_loops counts it.
-    uint32_t idle = compute_idle(inst, last_time);
+    uint64_t idle = compute_idle_cycles(inst, last_time);
     if (!edge.contains(inst.pc)) continue;
     const size_t index = body_dword(edge, inst.pc.address);
     auto& dword = dwords[index];

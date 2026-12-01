@@ -69,14 +69,22 @@ inline uint64_t duration_cycles(
   return inst.duration > 0 ? static_cast<uint64_t>(inst.duration) : 0;
 }
 
+/// Compute idle time (wide 64-bit cycles) for an instruction given the previous
+/// instruction's end time. Returns the idle value and updates last_time.
+inline uint64_t compute_idle_cycles(
+    const rocprofiler_thread_trace_decoder_inst_t& inst, int64_t& last_time) {
+  uint64_t idle = 0;
+  if (inst.time >= last_time)
+    idle = static_cast<uint64_t>(inst.time - last_time);
+  last_time = inst.time + static_cast<int64_t>(duration_cycles(inst));
+  return idle;
+}
+
 /// Compute idle time for an instruction given the previous instruction's
 /// end time. Returns the idle value and updates last_time.
 inline uint32_t compute_idle(
     const rocprofiler_thread_trace_decoder_inst_t& inst, int64_t& last_time) {
-  uint32_t idle = 0;
-  if (inst.time >= last_time) idle = inst.time - last_time;
-  last_time = inst.time + static_cast<int64_t>(duration_cycles(inst));
-  return idle;
+  return static_cast<uint32_t>(compute_idle_cycles(inst, last_time));
 }
 
 /// Returns true if this instruction should be skipped (null PC).
