@@ -124,6 +124,9 @@ uint64_t last_detect_loops_shared_header_pair_checks();
 /// Number of candidate pending-exit header lookups evaluated during the current
 /// thread's most recent `detect_loops` call.
 uint64_t last_detect_loops_pending_exit_checks();
+/// Number of records examined per loop during invocation-entry discovery in
+/// the current thread's most recent `detect_loops` call.
+uint64_t last_detect_loops_entry_discovery_visits();
 }  // namespace detail
 
 }  // namespace my_rocperf_tool

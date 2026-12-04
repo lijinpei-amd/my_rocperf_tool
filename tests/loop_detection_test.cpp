@@ -63,9 +63,10 @@ class WaveBuilder {
 
   // A record the decoder could not attribute to a code object. It overlaps
   // the next record's start, so timing it would zero that record's idle.
-  WaveBuilder& null_pc() {
+  WaveBuilder& null_pc(
+      rocprofiler_thread_trace_decoder_inst_category_t category = kValu) {
     rocprofiler_thread_trace_decoder_inst_t inst{};
-    inst.category = kValu;
+    inst.category = category;
     inst.duration = 1000;
     inst.time = next_time_ - kSpacing / 2;
     insts_.push_back(inst);
@@ -3821,6 +3822,106 @@ TEST(DetectLoopsTest,
       EXPECT_EQ(main_loop->stats.total_inst_count, 12u + 2u * helpers);
       EXPECT_EQ(main_loop->stats.total_duration, (12u + 2u * helpers) * 4u);
     }
+  }
+}
+
+TEST(DetectLoopsTest, CaptureStartingAtHelperReturnKeepsPassesTogether) {
+  WaveBuilder builder;
+  builder.inst(0x180, kSalu)
+      .inst(0x108, kSalu)
+      .inst(0x10c, kJump)
+      .inst(0x100, kSalu)
+      .inst(0x104, kSalu)
+      .inst(0x180, kSalu)
+      .inst(0x108, kSalu)
+      .inst(0x10c, kNext)
+      .inst(0x110, kSalu);
+
+  const auto info = detect_loops(builder.wave(), /*wave_complete=*/false);
+  ASSERT_EQ(info.loops.size(), 1u);
+  EXPECT_EQ(info.loops[0].back_edge, (BackEdge{kCodeObject, 0x10c, 0x100}));
+  EXPECT_EQ(info.loops[0].stats.iteration_count, 2u);
+  EXPECT_EQ(info.loops[0].stats.total_duration, 6u * kDuration);
+}
+
+TEST(DetectLoopsTest, RotatedLoopReentersAcrossCallSitesAndContextSaves) {
+  constexpr auto kContext = ROCPROFILER_THREAD_TRACE_DECODER_INST_CONTEXT;
+  for (bool common_entry : {false, true}) {
+    for (bool context_save : {false, true}) {
+      for (unsigned calls : {2u, 3u, 4u}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "common_entry=" << common_entry
+                     << " context_save=" << context_save << " calls=" << calls);
+        WaveBuilder builder;
+        for (unsigned call = 0; call < calls; ++call) {
+          builder.inst(8u * call, kSalu).inst(8u * call + 4u, kSalu);
+          if (common_entry) builder.inst(0x80, kJump);
+          if (call != 0 && context_save) builder.null_pc(kContext);
+          builder.inst(0x104, kNext)
+              .inst(0x108, kJump)
+              .inst(0x100, kSalu)
+              .inst(0x104, kJump)
+              .inst(0x10c, kSalu);
+        }
+        builder.inst(8u * calls, kSalu);
+
+        const auto info = detect_loops(builder.wave());
+        ASSERT_EQ(info.loops.size(), 1u);
+        EXPECT_EQ(info.loops[0].back_edge,
+                  (BackEdge{kCodeObject, 0x108, 0x100}));
+        EXPECT_EQ(info.loops[0].stats.iteration_count, 2u * calls);
+        EXPECT_EQ(info.loops[0].stats.total_duration, 4u * calls * kDuration);
+        EXPECT_EQ(info.loops[0].stats.total_idle, 4u * calls * kIdle);
+      }
+    }
+  }
+}
+
+TEST(DetectLoopsTest, RotatedLoopKeepsEarlierReentryWhenCaptureEndsInHelper) {
+  WaveBuilder builder;
+  for (unsigned call = 0; call < 2u; ++call) {
+    builder.inst(8u * call, kSalu)
+        .inst(8u * call + 4u, kSalu)
+        .inst(0x80, kJump)
+        .inst(0x104, kNext)
+        .inst(0x108, kJump)
+        .inst(0x100, kSalu)
+        .inst(0x180, kSalu);
+    if (call == 0) builder.inst(0x104, kJump).inst(0x10c, kSalu);
+  }
+
+  const auto info = detect_loops(builder.wave(), /*wave_complete=*/false);
+  ASSERT_EQ(info.loops.size(), 1u);
+  EXPECT_EQ(info.loops[0].back_edge, (BackEdge{kCodeObject, 0x108, 0x100}));
+  EXPECT_EQ(info.loops[0].stats.iteration_count, 4u);
+  EXPECT_EQ(info.loops[0].stats.total_duration, 7u * kDuration);
+}
+
+TEST(DetectLoopsTest, HeaderEnteredLoopsSkipRotatedEntryDiscoveryScan) {
+  for (uint64_t loops : {1u, 256u}) {
+    SCOPED_TRACE(loops);
+    const uint64_t body_size = loops == 1 ? 1024 : 2;
+    WaveBuilder builder;
+    for (uint64_t i = 0; i < loops; ++i) {
+      const uint64_t header = 0x100 + (body_size + 2) * 4 * i;
+      builder.inst(header - 4, kSalu);
+      for (bool taken : {true, false}) {
+        for (uint64_t offset = 0; offset + 1 < body_size; ++offset) {
+          builder.inst(header + 4 * offset, kValu);
+        }
+        builder.inst(header + 4 * (body_size - 1), taken ? kJump : kNext);
+      }
+      builder.inst(header + 4 * body_size, kSalu);
+    }
+    const auto wave = builder.wave();
+    const auto info = detect_loops(wave);
+    ASSERT_EQ(info.loops.size(), loops);
+    for (const auto& loop : info.loops) {
+      EXPECT_EQ(loop.stats.iteration_count, 2u);
+      EXPECT_EQ(loop.stats.total_duration, 2u * body_size * kDuration);
+    }
+    EXPECT_LE(detail::last_detect_loops_entry_discovery_visits(),
+              body_size * loops);
   }
 }
 
