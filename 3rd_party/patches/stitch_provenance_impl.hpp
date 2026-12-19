@@ -16,6 +16,7 @@ static thread_local my_rocperf_tool_stitch_provenance_observer_t
 static thread_local my_rocperf_tool_stitch_estimated_wait_observer_t
     g_my_rocperf_tool_estimated_wait_observer{nullptr, nullptr, nullptr};
 static thread_local uint64_t g_my_rocperf_tool_wait_lookahead_steps = 0;
+static thread_local uint64_t g_my_rocperf_tool_wait_bound_steps = 0;
 static thread_local uint64_t g_my_rocperf_tool_barrier_dedup_checks = 0;
 static thread_local uint64_t g_my_rocperf_tool_gfx9_align_states = 0;
 
@@ -37,6 +38,10 @@ my_rocperf_tool_set_stitch_estimated_wait_observer(
 
 uint64_t my_rocperf_tool_last_stitch_wait_lookahead_steps(void) {
   return g_my_rocperf_tool_wait_lookahead_steps;
+}
+
+uint64_t my_rocperf_tool_last_stitch_wait_bound_steps(void) {
+  return g_my_rocperf_tool_wait_bound_steps;
 }
 
 uint64_t my_rocperf_tool_last_stitch_barrier_dedup_checks(void) {
@@ -163,6 +168,7 @@ struct StitchWavePatched {
         wait_lookahead_memo;
     std::unordered_map<WaitLookKey, uint8_t, WaitLookKeyHash> gfx9_align_memo;
     g_my_rocperf_tool_wait_lookahead_steps = 0;
+    g_my_rocperf_tool_wait_bound_steps = 0;
     g_my_rocperf_tool_barrier_dedup_checks = 0;
     g_my_rocperf_tool_gfx9_align_states = 0;
     struct ImmedChainInfo {
@@ -234,21 +240,55 @@ struct StitchWavePatched {
     };
     std::unordered_map<pcinfo_t, ImmedChainInfo> immed_chain_cache;
     std::unordered_map<RunEndKey, RunEndCache, RunEndKeyHash> run_end_cache;
-    struct Gfx12BoundVals {
-      bool bounded = false;
-      bool require_min_tok = false;
+    struct Gfx12TokenCounts {
       uint32_t min_tok = 0;
       uint32_t max_tok = 0;
       std::array<uint32_t, 8> max_cat{};
+
+      void add_instruction(size_t category) {
+        ++min_tok;
+        ++max_tok;
+        ++max_cat[category];
+      }
+
+      void add(const Gfx12TokenCounts& whole,
+               const Gfx12TokenCounts* suffix = nullptr) {
+        min_tok += whole.min_tok - (suffix ? suffix->min_tok : 0);
+        max_tok += whole.max_tok - (suffix ? suffix->max_tok : 0);
+        for (size_t c = 0; c < max_cat.size(); ++c)
+          max_cat[c] += whole.max_cat[c] - (suffix ? suffix->max_cat[c] : 0);
+      }
     };
-    struct Gfx12StopBounds {
-      Gfx12BoundVals full;
-      Gfx12BoundVals at_xfer;
-      uint32_t xfer_salu_req = 0;
+    struct Gfx12BoundVals {
+      bool bounded = false;
+      bool require_min_tok = false;
+      Gfx12TokenCounts counts;
     };
-    std::unordered_map<RunEndKey, Gfx12StopBounds, RunEndKeyHash>
-        gfx12_stop_bounds_cache;
-    std::unordered_map<pcinfo_t, bool> gfx12_anchor_reaches_xfer_cache;
+    enum class Gfx12TermKind : uint8_t {
+      kNull,
+      kEndpgm,
+      kBranch,
+      kDirectCall,
+      kIndirectXfer,
+      kUnbounded,
+    };
+    struct Gfx12StaticSeg {
+      uint64_t seg_id = 0;
+      uint32_t dist_to_term = 0;
+      Gfx12TermKind term_kind = Gfx12TermKind::kNull;
+      assemblyLinePtr term_la = nullptr;
+      Gfx12TokenCounts to_term;
+      std::optional<pcinfo_t> prev_pc;
+    };
+    struct Gfx12CallSuffix {
+      Gfx12TermKind term_kind = Gfx12TermKind::kUnbounded;
+      Gfx12TokenCounts counts;
+    };
+    uint64_t next_gfx12_seg_id = 1;
+    std::unordered_map<pcinfo_t, Gfx12StaticSeg> gfx12_static_seg_cache;
+    std::unordered_map<pcinfo_t, Gfx12CallSuffix> gfx12_call_suffix_cache;
+    std::unordered_map<pcinfo_t, assemblyLinePtr> gfx12_anchor_cache;
+    std::unordered_map<size_t, pcinfo_t> gfx12_filled_pc_infos;
     bool immed_index_built = false;
     std::vector<uint8_t> gfx12_has_pc;
     std::vector<size_t> immed_next_stop;
@@ -385,10 +425,39 @@ struct StitchWavePatched {
       }
     };
 
+    auto resolve_gfx12_anchor = [&](pcinfo_t pc) -> assemblyLinePtr {
+      std::vector<assemblyLinePtr*> skipped;
+      assemblyLinePtr target;
+      for (;;) {
+        auto [it, inserted] = gfx12_anchor_cache.try_emplace(pc);
+        if (!inserted) {
+          target = it->second;
+          break;
+        }
+        try {
+          target = pctranslator->getcode(pc);
+        } catch (...) {
+          target = nullptr;
+        }
+        if (!target || !is_skipped_category(target->cat)) {
+          it->second = target;
+          break;
+        }
+        ++g_my_rocperf_tool_wait_bound_steps;
+        // The null entry also terminates cycles through skipped instructions.
+        skipped.push_back(&it->second);
+        pc = target->next;
+      }
+      for (auto* entry : skipped) *entry = target;
+      return target;
+    };
+
     auto anchor_matches_safe = [&](pcinfo_t anchor, pcinfo_t la_addr) -> bool {
-      if (anchor.code_object_id == la_addr.code_object_id &&
-          anchor.address == la_addr.address)
-        return true;
+      if (anchor == la_addr) return true;
+      if (gfxip == 12 && wave.exclude_barrier_wait) {
+        const auto target = resolve_gfx12_anchor(anchor);
+        return target && target->addr == la_addr;
+      }
       try {
         auto a = pctranslator->getcode(anchor);
         while (a && is_skipped_category(a->cat)) a = next_code_safe(a, false);
@@ -1764,8 +1833,11 @@ struct StitchWavePatched {
               gfx12_has_pc.assign(n_inst, 0);
               for (size_t i = 0; i < n_inst; ++i)
                 if (bValid(wave.instructions.at(i).pc)) gfx12_has_pc[i] = 1;
-              for (const auto& entry : wave.pc_infos)
-                if (entry.first < n_inst) gfx12_has_pc[entry.first] = 1;
+              for (const auto& [idx, pc] : wave.pc_infos) {
+                if (idx >= n_inst) continue;
+                gfx12_has_pc[idx] = 1;
+                if (bValid(pc)) gfx12_filled_pc_infos.try_emplace(idx, pc);
+              }
               immed_rank.assign(n_inst + 1, 0);
               immed_idx_of_rank.clear();
               gfx12_non_trap_prefix.assign(n_inst + 1, 0);
@@ -1845,32 +1917,178 @@ struct StitchWavePatched {
               }
               gfx12_prev_non_trap[n_inst] = prev_nt;
             }
-            auto get_gfx12_stop_bounds =
-                [&](const assemblyLinePtr& start_la,
-                    size_t end_idx) -> Gfx12StopBounds {
-              if (!start_la) return Gfx12StopBounds{};
+            // Endpoints are strictly ahead of the record being stitched, so
+            // their PC markers have yet to be consumed.
+            auto gfx12_endpoint_pc =
+                [&](size_t idx) -> std::optional<pcinfo_t> {
+              if (bValid(insts[idx].pc)) return insts[idx].pc;
+              auto it = gfx12_filled_pc_infos.find(idx);
+              if (it == gfx12_filled_pc_infos.end()) return std::nullopt;
+              return it->second;
+            };
+            auto get_gfx12_static_seg =
+                [&](const assemblyLinePtr& start_la) -> const Gfx12StaticSeg* {
+              if (!start_la) return nullptr;
+              if (auto c_it = gfx12_static_seg_cache.find(start_la->addr);
+                  c_it != gfx12_static_seg_cache.end())
+                return &c_it->second;
+              std::vector<assemblyLinePtr> walk;
+              std::unordered_set<pcinfo_t> in_walk;
+              assemblyLinePtr cur = start_la;
+              Gfx12StaticSeg base{};
+              for (;;) {
+                ++g_my_rocperf_tool_wait_bound_steps;
+                if (!cur) {
+                  base.seg_id = next_gfx12_seg_id++;
+                  base.term_kind = Gfx12TermKind::kNull;
+                  break;
+                }
+                if (auto c_it = gfx12_static_seg_cache.find(cur->addr);
+                    c_it != gfx12_static_seg_cache.end()) {
+                  base = c_it->second;
+                  if (!walk.empty()) {
+                    const pcinfo_t pred = walk.back()->addr;
+                    if (c_it->second.prev_pc && *c_it->second.prev_pc != pred) {
+                      base.seg_id = next_gfx12_seg_id++;
+                    } else {
+                      c_it->second.prev_pc = pred;
+                    }
+                  }
+                  break;
+                }
+                if (cur->line.find("s_endpgm") == 0) {
+                  base.seg_id = next_gfx12_seg_id++;
+                  base.term_kind = Gfx12TermKind::kEndpgm;
+                  base.term_la = cur;
+                  gfx12_static_seg_cache[cur->addr] = base;
+                  break;
+                }
+                if (cur->cat == InstCategory::BRANCH) {
+                  base.seg_id = next_gfx12_seg_id++;
+                  base.term_kind = Gfx12TermKind::kBranch;
+                  base.term_la = cur;
+                  gfx12_static_seg_cache[cur->addr] = base;
+                  break;
+                }
+                const bool is_dcall = is_direct_call_line(cur);
+                const bool is_ind = is_indirect_transfer_line(cur, 0);
+                if (is_dcall || is_ind) {
+                  base.seg_id = next_gfx12_seg_id++;
+                  base.term_kind =
+                      (cur->cat != InstCategory::SALU)
+                          ? Gfx12TermKind::kUnbounded
+                          : (is_dcall ? Gfx12TermKind::kDirectCall
+                                      : Gfx12TermKind::kIndirectXfer);
+                  base.term_la = cur;
+                  gfx12_static_seg_cache[cur->addr] = base;
+                  break;
+                }
+                if (!in_walk.insert(cur->addr).second) {
+                  base.seg_id = next_gfx12_seg_id++;
+                  base.term_kind = Gfx12TermKind::kUnbounded;
+                  break;
+                }
+                walk.push_back(cur);
+                cur = next_code_safe(cur, false);
+              }
+              for (size_t i = walk.size(); i-- > 0;) {
+                ++g_my_rocperf_tool_wait_bound_steps;
+                const auto& ln = walk[i];
+                base.dist_to_term += 1;
+                if (!is_skipped_category(ln->cat)) {
+                  auto& counts = base.to_term;
+                  ++counts.max_tok;
+                  if (!is_opt_wait_line(ln)) ++counts.min_tok;
+                  switch (ln->cat) {
+                    case InstCategory::VALU:
+                    case InstCategory::V_MOV_B64:
+                      ++counts.max_cat[0];
+                      break;
+                    case InstCategory::SALU:
+                      ++counts.max_cat[1];
+                      break;
+                    case InstCategory::SMEM:
+                      ++counts.max_cat[2];
+                      break;
+                    case InstCategory::VMEM:
+                      ++counts.max_cat[3];
+                      ++counts.max_cat[4];
+                      break;
+                    case InstCategory::FLAT:
+                      ++counts.max_cat[4];
+                      break;
+                    case InstCategory::LDS:
+                      ++counts.max_cat[5];
+                      break;
+                    case InstCategory::BVH:
+                      ++counts.max_cat[7];
+                      break;
+                    default:
+                      break;
+                  }
+                  if (can_emit_msg_line(ln)) ++counts.max_cat[6];
+                }
+                base.prev_pc = (i > 0)
+                                   ? std::optional<pcinfo_t>{walk[i - 1]->addr}
+                                   : std::nullopt;
+                gfx12_static_seg_cache[ln->addr] = base;
+              }
+              return &gfx12_static_seg_cache.at(start_la->addr);
+            };
+            auto get_gfx12_call_suffix = [&](assemblyLinePtr call) {
+              std::vector<std::pair<Gfx12CallSuffix*, const Gfx12StaticSeg*>>
+                  pending;
+              Gfx12CallSuffix suffix;
+              // A cached suffix gives an upper bound even if an anchor stops
+              // alignment before the end of this path. Stop at the first
+              // indirect transfer, branch or end of program.
+              for (;;) {
+                auto [it, inserted] =
+                    gfx12_call_suffix_cache.try_emplace(call->addr);
+                if (!inserted) {
+                  // An in-progress call still has the default unbounded value.
+                  suffix = it->second;
+                  break;
+                }
+                ++g_my_rocperf_tool_wait_bound_steps;
+                const auto* target =
+                    get_gfx12_static_seg(next_code_safe(call, true));
+                pending.emplace_back(&it->second, target);
+                if (target && target->term_kind == Gfx12TermKind::kDirectCall) {
+                  call = target->term_la;
+                  continue;
+                }
+                suffix.term_kind =
+                    target ? target->term_kind : Gfx12TermKind::kNull;
+                if (suffix.term_kind == Gfx12TermKind::kEndpgm)
+                  suffix.counts.add_instruction(6);  // MSG
+                if (suffix.term_kind == Gfx12TermKind::kIndirectXfer)
+                  suffix.counts.add_instruction(1);  // SALU
+                break;
+              }
+              if (suffix.term_kind != Gfx12TermKind::kUnbounded) {
+                for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
+                  ++g_my_rocperf_tool_wait_bound_steps;
+                  suffix.counts.add_instruction(1);  // SALU
+                  if (it->second) suffix.counts.add(it->second->to_term);
+                  *it->first = suffix;
+                }
+              }
+              return suffix;
+            };
+            auto get_gfx12_stop_bounds = [&](const assemblyLinePtr& start_la,
+                                             size_t idx,
+                                             size_t end_idx) -> Gfx12BoundVals {
+              if (!start_la) return Gfx12BoundVals{};
               const bool end_is_wave_end =
                   end_idx >= wave.instructions.size() ||
                   wave.instructions.at(end_idx).category ==
                       WaveInstCategory::WAVE_NOT_FINISHED;
               const bool end_has_pc = !end_is_wave_end && gfx12_has_pc[end_idx];
-              bool end_is_unfilled_anchor = false;
-              bool end_is_filled_anchor = false;
-              assemblyLinePtr anchor_la = nullptr;
-              if (end_has_pc) {
-                if (auto anchor = explicit_pc_at(static_cast<int>(end_idx))) {
-                  end_is_filled_anchor = true;
-                  try {
-                    anchor_la = pctranslator->getcode(*anchor);
-                    while (anchor_la && is_skipped_category(anchor_la->cat))
-                      anchor_la = next_code_safe(anchor_la, false);
-                  } catch (...) {
-                    anchor_la = nullptr;
-                  }
-                } else {
-                  end_is_unfilled_anchor = true;
-                }
-              }
+              const auto anchor =
+                  end_has_pc ? gfx12_endpoint_pc(end_idx) : std::nullopt;
+              const auto anchor_la =
+                  anchor ? resolve_gfx12_anchor(*anchor) : nullptr;
               const bool end_is_branch_tok =
                   !end_is_wave_end && !end_has_pc &&
                   (wave.instructions.at(end_idx).category ==
@@ -1881,201 +2099,112 @@ struct StitchWavePatched {
                   !end_is_wave_end && !end_has_pc &&
                   wave.instructions.at(end_idx).category ==
                       WaveInstCategory::JUMP;
-              bool anchor_can_reach_xfer = false;
-              if (anchor_la && anchor_la->line.find("s_endpgm") != 0 &&
-                  anchor_la->cat != InstCategory::BRANCH) {
-                if (auto ar_it =
-                        gfx12_anchor_reaches_xfer_cache.find(anchor_la->addr);
-                    ar_it != gfx12_anchor_reaches_xfer_cache.end()) {
-                  anchor_can_reach_xfer = ar_it->second;
-                } else {
-                  std::unordered_set<pcinfo_t> seen;
-                  assemblyLinePtr probe = anchor_la;
-                  while (probe && probe->line.find("s_endpgm") != 0 &&
-                         probe->cat != InstCategory::BRANCH) {
-                    if (is_direct_call_line(probe) ||
-                        is_indirect_transfer_line(probe, 0)) {
-                      anchor_can_reach_xfer = true;
-                      break;
-                    }
-                    if (!seen.insert(probe->addr).second) {
-                      anchor_can_reach_xfer = true;
-                      break;
-                    }
-                    probe = next_code_safe(probe, false);
-                  }
-                  gfx12_anchor_reaches_xfer_cache[anchor_la->addr] =
-                      anchor_can_reach_xfer;
-                }
-              }
-              const bool stop_at_anchor = anchor_la && !anchor_can_reach_xfer;
-              const RunEndKey sk{start_la->addr.code_object_id,
-                                 start_la->addr.address, end_idx};
-              if (auto c_it = gfx12_stop_bounds_cache.find(sk);
-                  c_it != gfx12_stop_bounds_cache.end())
-                return c_it->second;
-              auto add_line_bounds = [&](Gfx12BoundVals& b,
-                                         const assemblyLinePtr& ln) {
-                if (!b.bounded || is_skipped_category(ln->cat)) return;
-                b.max_tok += 1;
-                if (!is_opt_wait_line(ln)) b.min_tok += 1;
-                switch (ln->cat) {
-                  case InstCategory::VALU:
-                  case InstCategory::V_MOV_B64:
-                    b.max_cat[0] += 1;
-                    break;
-                  case InstCategory::SALU:
-                    b.max_cat[1] += 1;
-                    break;
-                  case InstCategory::SMEM:
-                    b.max_cat[2] += 1;
-                    break;
-                  case InstCategory::VMEM:
-                    b.max_cat[3] += 1;
-                    b.max_cat[4] += 1;
-                    break;
-                  case InstCategory::FLAT:
-                    b.max_cat[4] += 1;
-                    break;
-                  case InstCategory::LDS:
-                    b.max_cat[5] += 1;
-                    break;
-                  case InstCategory::BVH:
-                    b.max_cat[7] += 1;
-                    break;
-                  default:
-                    break;
-                }
-                if (can_emit_msg_line(ln)) b.max_cat[6] += 1;
-              };
-              auto union_bound_vals =
-                  [](const Gfx12BoundVals& a,
-                     const Gfx12BoundVals& b) -> Gfx12BoundVals {
-                Gfx12BoundVals u{};
-                if (!a.bounded || !b.bounded) return u;
-                u.bounded = true;
-                u.require_min_tok = a.require_min_tok && b.require_min_tok;
-                u.min_tok = std::min(a.min_tok, b.min_tok);
-                u.max_tok = std::max(a.max_tok, b.max_tok);
-                for (size_t c = 0; c < 8; ++c)
-                  u.max_cat[c] = std::max(a.max_cat[c], b.max_cat[c]);
-                return u;
-              };
-              struct SegItem {
-                assemblyLinePtr line;
-                bool is_xfer = false;
-                bool is_direct_call = false;
-              };
-              std::vector<SegItem> seg;
-              std::unordered_set<pcinfo_t> in_walk;
-              assemblyLinePtr cur = start_la;
-              Gfx12StopBounds bounds{};
-              for (;;) {
-                if (!cur) {
-                  bounds = Gfx12StopBounds{};
-                  bounds.full.bounded = true;
-                  break;
-                }
-                const RunEndKey ck{cur->addr.code_object_id, cur->addr.address,
-                                   end_idx};
-                if (auto c_it = gfx12_stop_bounds_cache.find(ck);
-                    c_it != gfx12_stop_bounds_cache.end()) {
-                  bounds = c_it->second;
-                  break;
-                }
-                if (stop_at_anchor &&
-                    cur->addr.code_object_id ==
-                        anchor_la->addr.code_object_id &&
-                    cur->addr.address == anchor_la->addr.address) {
-                  bounds = Gfx12StopBounds{};
-                  bounds.full.bounded = true;
-                  bounds.full.require_min_tok = true;
-                  gfx12_stop_bounds_cache[ck] = bounds;
-                  break;
-                }
-                if (cur->line.find("s_endpgm") == 0) {
-                  bounds = Gfx12StopBounds{};
-                  bounds.full.bounded = true;
-                  bounds.full.min_tok = 1;
-                  bounds.full.max_tok = 1;
-                  bounds.full.max_cat[6] = 1;  // MSG
-                  gfx12_stop_bounds_cache[ck] = bounds;
-                  break;
-                }
-                if (cur->cat == InstCategory::BRANCH) {
-                  bounds = Gfx12StopBounds{};
-                  bounds.full.bounded = true;
-                  bounds.full.require_min_tok = end_is_branch_tok;
-                  gfx12_stop_bounds_cache[ck] = bounds;
-                  break;
-                }
-                const bool is_dcall = is_direct_call_line(cur);
-                const bool is_ind = is_indirect_transfer_line(cur, 0);
-                if (is_dcall || is_ind) {
-                  if (cur->cat != InstCategory::SALU) {
-                    bounds = Gfx12StopBounds{};
-                    gfx12_stop_bounds_cache[ck] = bounds;
-                    break;
-                  }
-                  if (!in_walk.insert(cur->addr).second) {
-                    bounds = Gfx12StopBounds{};
-                    break;
-                  }
-                  seg.push_back({cur, true, is_dcall});
-                  cur = next_code_safe(cur, is_dcall);
-                  continue;
-                }
-                if (!in_walk.insert(cur->addr).second) {
-                  bounds = Gfx12StopBounds{};
-                  break;
-                }
-                seg.push_back({cur, false, false});
-                cur = next_code_safe(cur, false);
-              }
-              for (size_t i = seg.size(); i-- > 0;) {
-                const auto& item = seg[i];
-                const auto& ln = item.line;
-                if (item.is_xfer) {
-                  Gfx12BoundVals stop_here{};
-                  stop_here.bounded = true;
-                  stop_here.require_min_tok = end_is_filled_anchor;
-                  add_line_bounds(stop_here, ln);
+              const size_t last_nt = gfx12_prev_non_trap[end_idx];
+              const uint32_t salu_in_seg =
+                  gfx12_cat_prefix[end_idx][1] - gfx12_cat_prefix[idx][1];
+              const uint32_t salu_before_last =
+                  (last_nt >= idx && last_nt < end_idx)
+                      ? (gfx12_cat_prefix[last_nt][1] -
+                         gfx12_cat_prefix[idx][1])
+                      : 0u;
 
-                  Gfx12BoundVals cont = bounds.full;
-                  if (cont.bounded) {
-                    add_line_bounds(cont, ln);
-                    if (end_is_wave_end || end_is_unfilled_anchor ||
-                        (item.is_direct_call && end_is_jump_tok))
-                      cont.require_min_tok = false;
-                  }
-                  if (end_is_wave_end || end_is_unfilled_anchor ||
-                      end_is_filled_anchor ||
-                      (item.is_direct_call && end_is_jump_tok)) {
-                    Gfx12BoundVals stop_env = stop_here;
-                    if (end_is_wave_end || end_is_unfilled_anchor ||
-                        (item.is_direct_call && end_is_jump_tok)) {
-                      stop_env.require_min_tok = false;
-                      if (item.is_direct_call && end_is_jump_tok)
-                        stop_env.min_tok = 0;
+              Gfx12BoundVals acc{};
+              acc.bounded = true;
+              acc.require_min_tok = true;
+              assemblyLinePtr cur_start = start_la;
+              constexpr size_t kMaxCallHops = 8;
+              std::array<pcinfo_t, kMaxCallHops> visited_calls{};
+              for (size_t hop = 0; hop <= kMaxCallHops; ++hop) {
+                const Gfx12StaticSeg* seg = get_gfx12_static_seg(cur_start);
+                if (!seg || seg->term_kind == Gfx12TermKind::kUnbounded) {
+                  acc.bounded = false;
+                  break;
+                }
+                if (anchor_la) {
+                  const bool anchor_at_term =
+                      seg->term_la && seg->term_la->addr == anchor_la->addr;
+                  const Gfx12TokenCounts* after_anchor = nullptr;
+                  if (auto a_it = gfx12_static_seg_cache.find(anchor_la->addr);
+                      a_it != gfx12_static_seg_cache.end() &&
+                      a_it->second.seg_id == seg->seg_id &&
+                      (hop > 0
+                           ? (a_it->second.dist_to_term <= seg->dist_to_term)
+                           : (a_it->second.dist_to_term < seg->dist_to_term)))
+                    after_anchor = &a_it->second.to_term;
+                  if (anchor_at_term || after_anchor) {
+                    const bool term_is_salu_xfer =
+                        seg->term_kind == Gfx12TermKind::kDirectCall ||
+                        seg->term_kind == Gfx12TermKind::kIndirectXfer;
+                    const uint32_t salu_to_hit_term =
+                        acc.counts.max_cat[1] + seg->to_term.max_cat[1] + 1u;
+                    if (!term_is_salu_xfer || salu_in_seg < salu_to_hit_term) {
+                      acc.counts.add(seg->to_term, after_anchor);
+                      break;
                     }
-                    bounds.full = union_bound_vals(stop_env, cont);
-                  } else {
-                    bounds.full = cont;
-                  }
-                  bounds.at_xfer = stop_here;
-                  bounds.xfer_salu_req = 1;
-                } else {
-                  add_line_bounds(bounds.full, ln);
-                  if (bounds.xfer_salu_req > 0 && bounds.at_xfer.bounded) {
-                    add_line_bounds(bounds.at_xfer, ln);
-                    if (ln->cat == InstCategory::SALU)
-                      bounds.xfer_salu_req += 1;
+                    acc.require_min_tok = false;
                   }
                 }
-                gfx12_stop_bounds_cache[{ln->addr.code_object_id,
-                                         ln->addr.address, end_idx}] = bounds;
+                acc.counts.add(seg->to_term);
+
+                if (seg->term_kind == Gfx12TermKind::kNull) {
+                  acc.require_min_tok = false;
+                  break;
+                }
+                if (seg->term_kind == Gfx12TermKind::kEndpgm) {
+                  acc.counts.add_instruction(6);  // MSG
+                  acc.require_min_tok = false;
+                  break;
+                }
+                if (seg->term_kind == Gfx12TermKind::kBranch) {
+                  acc.require_min_tok =
+                      acc.require_min_tok && end_is_branch_tok;
+                  break;
+                }
+                const uint32_t salu_needed = acc.counts.max_cat[1] + 1u;
+                if (salu_before_last < salu_needed) {
+                  acc.counts.add_instruction(1);  // SALU
+                  acc.require_min_tok =
+                      acc.require_min_tok && anchor.has_value();
+                  break;
+                }
+                if (seg->term_kind == Gfx12TermKind::kIndirectXfer) {
+                  acc.bounded = false;
+                  break;
+                }
+                if (hop == kMaxCallHops) {
+                  const auto suffix = get_gfx12_call_suffix(seg->term_la);
+                  acc.counts.add(suffix.counts);
+                  // An indirect transfer can invalidate the upper bound only
+                  // if a SALU record can reach it before the last record.
+                  acc.bounded =
+                      suffix.term_kind != Gfx12TermKind::kUnbounded &&
+                      (suffix.term_kind != Gfx12TermKind::kIndirectXfer ||
+                       salu_before_last < acc.counts.max_cat[1]);
+                  acc.require_min_tok =
+                      acc.require_min_tok &&
+                      suffix.term_kind == Gfx12TermKind::kBranch &&
+                      end_is_branch_tok;
+                  break;
+                }
+                const auto seen_end = visited_calls.begin() + hop;
+                if (std::find(visited_calls.begin(), seen_end,
+                              seg->term_la->addr) != seen_end) {
+                  acc.bounded = false;
+                  break;
+                }
+                visited_calls[hop] = seg->term_la->addr;
+                ++g_my_rocperf_tool_wait_bound_steps;
+                acc.counts.add_instruction(1);  // SALU
+                if (end_is_wave_end || end_has_pc || end_is_jump_tok) {
+                  acc.require_min_tok = false;
+                }
+                cur_start = next_code_safe(seg->term_la, true);
+                if (!cur_start) {
+                  acc.require_min_tok = false;
+                  break;
+                }
               }
-              return bounds;
+              return acc;
             };
             auto rank_to_token_idx = [&](size_t r, size_t end_idx) -> size_t {
               return r >= immed_rank[end_idx] ? end_idx : immed_idx_of_rank[r];
@@ -2157,8 +2286,8 @@ struct StitchWavePatched {
                   result = true;
                   have_result = true;
                 } else {
-                  while (la && is_skipped_category(la->cat))
-                    la = next_code_safe(la, false);
+                  if (la && is_skipped_category(la->cat))
+                    la = resolve_gfx12_anchor(la->addr);
                   if (!la) {
                     result = false;
                     have_result = true;
@@ -2203,18 +2332,9 @@ struct StitchWavePatched {
                     const ImmedChainInfo chain = get_immed_chain(la);
                     bool anchor_resolved = false;
                     if (end_idx < wave.instructions.size() &&
-                        has_any_explicit_pc(static_cast<int>(end_idx))) {
-                      if (auto anchor =
-                              explicit_pc_at(static_cast<int>(end_idx))) {
-                        assemblyLinePtr anchor_la = nullptr;
-                        try {
-                          anchor_la = pctranslator->getcode(*anchor);
-                          while (anchor_la &&
-                                 is_skipped_category(anchor_la->cat))
-                            anchor_la = next_code_safe(anchor_la, false);
-                        } catch (...) {
-                          anchor_la = nullptr;
-                        }
+                        gfx12_has_pc[end_idx]) {
+                      if (auto anchor = gfx12_endpoint_pc(end_idx)) {
+                        const auto anchor_la = resolve_gfx12_anchor(*anchor);
                         if (anchor_la && is_plain_immed_code(anchor_la)) {
                           const ImmedChainInfo anchor_chain =
                               get_immed_chain(anchor_la);
@@ -2324,34 +2444,27 @@ struct StitchWavePatched {
                         !is_indirect_transfer_line(la, 0) &&
                         !is_direct_call_line(la)) {
                       const size_t seg_end = gfx12_next_cfg_stop[idx];
-                      const Gfx12StopBounds sb =
-                          get_gfx12_stop_bounds(la, seg_end);
-                      const uint32_t rem_tok = gfx12_non_trap_prefix[seg_end] -
-                                               gfx12_non_trap_prefix[idx];
-                      auto is_pruned_by =
-                          [&](const Gfx12BoundVals& bv) -> bool {
-                        if (!bv.bounded) return false;
-                        if (rem_tok > bv.max_tok ||
-                            (bv.require_min_tok && rem_tok < bv.min_tok))
-                          return true;
-                        for (size_t c = 0; c < 8; ++c) {
-                          if (gfx12_cat_prefix[seg_end][c] -
-                                  gfx12_cat_prefix[idx][c] >
-                              bv.max_cat[c])
-                            return true;
+                      const Gfx12BoundVals bv =
+                          get_gfx12_stop_bounds(la, idx, seg_end);
+                      if (bv.bounded) {
+                        const uint32_t rem_tok =
+                            gfx12_non_trap_prefix[seg_end] -
+                            gfx12_non_trap_prefix[idx];
+                        if (rem_tok > bv.counts.max_tok ||
+                            (bv.require_min_tok &&
+                             rem_tok < bv.counts.min_tok)) {
+                          pruned = true;
+                        } else {
+                          for (size_t c = 0; c < 8; ++c) {
+                            if (gfx12_cat_prefix[seg_end][c] -
+                                    gfx12_cat_prefix[idx][c] >
+                                bv.counts.max_cat[c]) {
+                              pruned = true;
+                              break;
+                            }
+                          }
                         }
-                        return false;
-                      };
-                      const size_t last_nt = gfx12_prev_non_trap[seg_end];
-                      const uint32_t salu_before_last =
-                          (last_nt >= idx && last_nt < seg_end)
-                              ? (gfx12_cat_prefix[last_nt][1] -
-                                 gfx12_cat_prefix[idx][1])
-                              : 0u;
-                      pruned = is_pruned_by(sb.full) ||
-                               (sb.xfer_salu_req > 0 &&
-                                salu_before_last < sb.xfer_salu_req &&
-                                is_pruned_by(sb.at_xfer));
+                      }
                     }
                     if (pruned || !lookahead_inst_matches(inst2cat, la)) {
                       it->second = 1;
@@ -2495,17 +2608,9 @@ struct StitchWavePatched {
                 bool has_stop_pc = false;
                 pcinfo_t stop_pc{0, 0};
                 if (ambig_end_idx < wave.instructions.size() &&
-                    has_any_explicit_pc(static_cast<int>(ambig_end_idx))) {
-                  if (auto anchor =
-                          explicit_pc_at(static_cast<int>(ambig_end_idx))) {
-                    assemblyLinePtr anchor_la = nullptr;
-                    try {
-                      anchor_la = pctranslator->getcode(*anchor);
-                      while (anchor_la && is_skipped_category(anchor_la->cat))
-                        anchor_la = next_code_safe(anchor_la, false);
-                    } catch (...) {
-                      anchor_la = nullptr;
-                    }
+                    gfx12_has_pc[ambig_end_idx]) {
+                  if (auto anchor = gfx12_endpoint_pc(ambig_end_idx)) {
+                    const auto anchor_la = resolve_gfx12_anchor(*anchor);
                     if (anchor_la && is_plain_immed_code(anchor_la)) {
                       const ImmedChainInfo anchor_chain =
                           get_immed_chain(anchor_la);

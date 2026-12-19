@@ -46,6 +46,9 @@ __attribute__((visibility("default"))) uint64_t
 my_rocperf_tool_last_stitch_wait_lookahead_steps(void);
 
 __attribute__((visibility("default"))) uint64_t
+my_rocperf_tool_last_stitch_wait_bound_steps(void);
+
+__attribute__((visibility("default"))) uint64_t
 my_rocperf_tool_last_stitch_barrier_dedup_checks(void);
 
 __attribute__((visibility("default"))) uint64_t
