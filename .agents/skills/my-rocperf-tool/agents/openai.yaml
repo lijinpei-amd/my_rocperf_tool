@@ -1,0 +1,4 @@
+interface:
+  display_name: "my_rocperf_tool"
+  short_description: "Analyze AMD GPU ATT traces with load_issue_stall"
+  default_prompt: "Use $my-rocperf-tool to find the main loop in this ATT capture and rank instructions by total stall cycles."
